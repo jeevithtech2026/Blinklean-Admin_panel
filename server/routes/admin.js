@@ -19,11 +19,19 @@ function classifyBookingVertical(b) {
   return 'houseCleaning';
 }
 
+const SUMMARY_CACHE_TTL_MS = 20 * 1000;
+let summaryCache = null;
+
 // ==============================================================================
 // 1. GET /api/v1/admin/dashboard-summary
 // ==============================================================================
 router.get('/dashboard-summary', async (req, res) => {
   console.log('[API Admin] GET /dashboard-summary request received.');
+  const bypassCache = req.query.refresh === 'true';
+
+  if (!bypassCache && summaryCache && Date.now() - summaryCache.ts < SUMMARY_CACHE_TTL_MS) {
+    return res.status(200).json(summaryCache.data);
+  }
   
   try {
     let customersCount = 0;
@@ -114,7 +122,7 @@ router.get('/dashboard-summary', async (req, res) => {
       }
     }
 
-    res.status(200).json({
+    const payload = {
       customers: Number(customersCount).toLocaleString(),
       customersTrend: '+12.5%',
       customersIsPositive: true,
@@ -140,7 +148,10 @@ router.get('/dashboard-summary', async (req, res) => {
         amountPaid,
         pendingSettlement,
       },
-    });
+    };
+
+    summaryCache = { ts: Date.now(), data: payload };
+    res.status(200).json(payload);
 
   } catch (error) {
     console.warn('[API Fallback] /dashboard-summary query failed. Returning mock database summary data. Reason:', error.message);

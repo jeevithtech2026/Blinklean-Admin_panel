@@ -1,49 +1,43 @@
-import React, { useState, useEffect } from 'react';
-import { MessageSquare, RefreshCw, AlertTriangle, WifiOff, Star, Heart } from 'lucide-react';
-import axiosInstance from '../api/axiosInstance';
+import React, { useState, useEffect, useCallback } from 'react';
+import { MessageSquare, RefreshCw, AlertTriangle, WifiOff, Star } from 'lucide-react';
 import FeedbacksTable from '../components/FeedbacksTable';
+import { fetchCachedEndpoint, getCachedValue } from '../utils/dataHelpers';
 
 const Feedbacks = () => {
-  const [feedbacks, setFeedbacks] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cached = getCachedValue('/api/v1/data/feedbacks');
+  const [feedbacks, setFeedbacks] = useState(() => cached?.data || []);
+  const [loading, setLoading] = useState(!cached?.data);
   const [isOffline, setIsOffline] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   // Derived Metrics
   const totalFeedbacks = feedbacks.length;
-  const avgRating = totalFeedbacks > 0 
+  const avgRating = totalFeedbacks > 0
     ? (feedbacks.reduce((acc, curr) => acc + (Number(curr.rating) || 0), 0) / totalFeedbacks).toFixed(1)
     : 0;
 
-  useEffect(() => {
-    let isMounted = true;
-    const fetchFeedbacks = async () => {
-      try {
-        setLoading(true);
-        setErrorMsg('');
-        setIsOffline(false);
+  const fetchFeedbacks = useCallback(async (forceRefresh = false) => {
+    try {
+      if (feedbacks.length === 0) setLoading(true);
+      setErrorMsg('');
+      setIsOffline(false);
 
-        const response = await axiosInstance.get('/api/v1/data/feedbacks');
-
-        if (isMounted && response.data) {
-          console.log('[Feedbacks] Successfully retrieved feedbacks from DynamoDB:', response.data);
-          setFeedbacks(response.data.data || []);
-        }
-      } catch (error) {
-        console.warn(`[Feedbacks API Error] /api/v1/data/feedbacks failed.`, error.message);
-        if (isMounted) {
-          setIsOffline(true);
-          setErrorMsg(`Failed to connect to backend: ${error.message}`);
-        }
-      } finally {
-        if (isMounted) setLoading(false);
+      const data = await fetchCachedEndpoint('/api/v1/data/feedbacks', { forceRefresh });
+      if (data) {
+        setFeedbacks(data.data || []);
       }
-    };
+    } catch (error) {
+      console.warn('[Feedbacks API Error] /api/v1/data/feedbacks failed.', error.message);
+      setIsOffline(true);
+      setErrorMsg(`Failed to connect to backend: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [feedbacks.length]);
 
+  useEffect(() => {
     fetchFeedbacks();
-
-    return () => { isMounted = false; };
-  }, []);
+  }, [fetchFeedbacks]);
 
   return (
     <div className="space-y-6">
@@ -62,8 +56,8 @@ const Feedbacks = () => {
             </div>
           )}
           <button
-            onClick={() => window.location.reload()}
-            className="flex items-center gap-2 rounded-xl bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-sm"
+            onClick={() => fetchFeedbacks(true)}
+            className="flex items-center gap-2 rounded-xl bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-sm cursor-pointer"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             Refresh

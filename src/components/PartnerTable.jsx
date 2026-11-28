@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle,
-  Clock, XCircle, Building2, UserCheck, Phone, MapPin, MessageSquare, Star, Briefcase
+  Clock, XCircle, Building2, UserCheck, Phone, MapPin, MessageSquare, Star, Briefcase, Eye, X, User, Wallet
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import BankDetailsModal from './BankDetailsModal';
@@ -22,6 +22,7 @@ const PartnerTable = ({ partners }) => {
   const [isVerifyModalOpen, setIsVerifyModalOpen] = useState(false);
   const [selectedPhonePartner, setSelectedPhonePartner] = useState(null);
   const [isPhoneModalOpen, setIsPhoneModalOpen] = useState(false);
+  const [detailPartner, setDetailPartner] = useState(null);
   const [, forceUpdate] = useState(0);
 
   useEffect(() => {
@@ -148,7 +149,11 @@ const PartnerTable = ({ partners }) => {
                   const isScrapManager = serviceType.toLowerCase().includes('scrap');
 
                   return (
-                    <tr key={partner.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors">
+                    <tr
+                      key={partner.id}
+                      onClick={() => setDetailPartner(partner)}
+                      className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors cursor-pointer"
+                    >
                       {/* Partner Name, Email, Phone & WhatsApp */}
                       <td className={tdPadding}>
                         <div className="flex items-start gap-3">
@@ -262,8 +267,17 @@ const PartnerTable = ({ partners }) => {
                       </td>
 
                       {/* Actions */}
-                      <td className={`${tdPadding} text-right`}>
+                      <td className={`${tdPadding} text-right`} onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailPartner(partner)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-violet-100 dark:hover:bg-violet-900/40 text-slate-700 dark:text-slate-300 hover:text-violet-700 dark:hover:text-violet-400 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                            title="View Full Partner Details"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            View
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -389,6 +403,127 @@ const PartnerTable = ({ partners }) => {
           forceUpdate(x => x + 1);
         }}
       />
+
+      {/* Partner Full Details Modal */}
+      {detailPartner && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          onClick={() => setDetailPartner(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300 font-black">
+                  {(detailPartner.name || '?').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white capitalize">{detailPartner.name || 'Partner'}</h3>
+                    {getStatusBadge(detailPartner.status)}
+                    {getKycBadge(detailPartner.kycStatus)}
+                  </div>
+                  <p className="text-xs font-mono text-slate-500 mt-0.5">ID: {detailPartner.id}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setDetailPartner(null)}
+                className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-2">
+                  <span className="font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <User className="h-3.5 w-3.5 text-violet-500" /> Contact Info
+                  </span>
+                  <div>
+                    <span className="text-slate-400 block">Phone</span>
+                    <span className="font-bold text-slate-900 dark:text-white text-sm">
+                      {detailPartner.phoneNumber || detailPartner.phone || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Email</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 break-all">
+                      {detailPartner.email || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">City</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      {detailPartner.city || 'Bengaluru'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-2">
+                  <span className="font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Wallet className="h-3.5 w-3.5 text-emerald-500" /> Performance & Earnings
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <span className="text-slate-400 block">Completed Jobs</span>
+                      <span className="text-base font-black text-slate-900 dark:text-white">{detailPartner.completedCount || 0}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Rating</span>
+                      <span className="text-base font-black text-amber-600">{Number(detailPartner.rating || 4.8).toFixed(1)} ★</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Weekly Earnings</span>
+                      <span className="font-bold text-violet-700 dark:text-violet-400">₹{Number(detailPartner.weeklyEarnings || detailPartner.earnings || 0).toLocaleString('en-IN')}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Lifetime Earnings</span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-400">₹{Number(detailPartner.totalEarnings || detailPartner.lifetimeEarnings || 0).toLocaleString('en-IN')}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-4 space-y-2">
+                <span className="font-bold uppercase tracking-wider text-slate-400 block">Service Category, Skills & Coverage Areas</span>
+                <div className="font-bold text-violet-700 dark:text-violet-300 text-sm">
+                  {detailPartner.selectedServiceType || detailPartner.category || 'General Cleaning'}
+                </div>
+                {detailPartner.selectedServiceArea && (
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    <strong>Areas:</strong> {detailPartner.selectedServiceArea}
+                  </p>
+                )}
+                {(detailPartner.skills || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {detailPartner.skills.map((sk) => (
+                      <span key={sk} className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
+                        {sk}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-4 space-y-1">
+                <span className="font-bold uppercase tracking-wider text-slate-400 block">Bank Account</span>
+                {detailPartner.bankDetails?.accountNumber ? (
+                  <div className="grid sm:grid-cols-3 gap-2 pt-1">
+                    <div><span className="text-slate-400 block">Bank</span><span className="font-bold text-slate-800 dark:text-slate-200">{detailPartner.bankDetails.bankName || 'Verified Bank'}</span></div>
+                    <div><span className="text-slate-400 block">Account No.</span><span className="font-mono font-bold text-slate-800 dark:text-slate-200">{detailPartner.bankDetails.accountNumber}</span></div>
+                    <div><span className="text-slate-400 block">IFSC</span><span className="font-mono font-bold text-slate-800 dark:text-slate-200">{detailPartner.bankDetails.ifscCode || '—'}</span></div>
+                  </div>
+                ) : (
+                  <span className="text-amber-600 font-semibold">No bank details linked yet</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

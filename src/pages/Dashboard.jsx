@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import {
   Users, UserCheck, Calendar, CheckCircle2, BarChart3, WifiOff, AlertTriangle,
-  ShieldCheck, Wallet, Car, Home, Recycle, TrendingUp, Droplets, Waves, Briefcase
+  ShieldCheck, Wallet, Car, Home, Recycle, TrendingUp, Droplets, Waves, Briefcase, IndianRupee
 } from 'lucide-react';
 import KpiCard from '../components/ui/KpiCard';
 import RefreshController from '../components/ui/RefreshController';
@@ -20,6 +20,7 @@ const Bookings = lazy(() => import('./Bookings'));
 const VerificationCodes = lazy(() => import('./VerificationCodes'));
 const Payouts = lazy(() => import('./Payouts'));
 const Services = lazy(() => import('./Services'));
+const Financials = lazy(() => import('./Financials'));
 
 const TabFallback = () => (
   <div className="flex items-center justify-center min-h-[240px] rounded-2xl border border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -230,6 +231,7 @@ const Dashboard = () => {
           { id: 'partners', label: 'Partner Management', icon: UserCheck },
           { id: 'bookings', label: 'Service Bookings', icon: Calendar },
           { id: 'services', label: 'Services Catalog', icon: Briefcase },
+          { id: 'financials', label: 'Financials & Payments', icon: IndianRupee },
           { id: 'verification-codes', label: 'Verification Codes', icon: ShieldCheck },
           { id: 'payouts', label: 'Partner Payouts', icon: Wallet },
         ].map((tab) => {
@@ -350,6 +352,7 @@ const Dashboard = () => {
             {activeTab === 'partners' && <Partners />}
             {activeTab === 'bookings' && <Bookings />}
             {activeTab === 'services' && <Services />}
+            {activeTab === 'financials' && <Financials />}
             {activeTab === 'verification-codes' && <VerificationCodes />}
             {activeTab === 'payouts' && <Payouts />}
           </Suspense>

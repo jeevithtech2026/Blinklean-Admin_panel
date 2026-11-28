@@ -944,6 +944,18 @@ router.get('/bookings', async (req, res) => {
         email: p.email || p.personalInfo?.email || '',
       });
     }
+    for (const b of rawBookings) {
+      const pid = b.partnerId;
+      if (!pid || pid === 'UNASSIGNED' || pid === 'Unassigned') continue;
+      const existing = partnerLookup.get(pid) || { name: '', phone: '', category: '', email: '' };
+      if (!existing.phone && (b.partnerPhone || b.assignedPartnerPhone)) {
+        existing.phone = b.partnerPhone || b.assignedPartnerPhone;
+      }
+      if (!existing.name && (b.partnerName || b.assignedPartnerName)) {
+        existing.name = (b.partnerName || b.assignedPartnerName).trim();
+      }
+      partnerLookup.set(pid, existing);
+    }
 
     const userLookup = new Map();
     for (const u of rawUsers) {

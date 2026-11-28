@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, UserCircle, MapPin, Phone, Calendar, MessageSquare, Edit3, Copy, Check } from 'lucide-react';
+import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, UserCircle, MapPin, Phone, Calendar, MessageSquare, Edit3, Copy, Check, Eye, X, User, KeyRound, Receipt } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import ExportButton from './ExportButton';
 import EditCustomerModal from './EditCustomerModal';
@@ -15,6 +15,7 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
   
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [detailCustomer, setDetailCustomer] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
 
   useEffect(() => {
@@ -159,7 +160,11 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
                   const hasPhone = phoneStr !== '—' && phoneStr !== '';
 
                   return (
-                    <tr key={customer.userId || customer.id || Math.random()} className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors">
+                    <tr
+                      key={customer.userId || customer.id || Math.random()}
+                      onClick={() => setDetailCustomer(customer)}
+                      className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors cursor-pointer"
+                    >
                       {/* Customer Info */}
                       <td className={tdPadding}>
                         <div className="flex items-center gap-3">
@@ -285,18 +290,29 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
                       </td>
 
                       {/* Actions */}
-                      <td className={`${tdPadding} text-right`}>
-                        <button
-                          onClick={() => {
-                            setSelectedCustomer(customer);
-                            setIsEditModalOpen(true);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 text-xs font-semibold transition-colors cursor-pointer"
-                          title="Edit Customer Contact & Address"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                          <span>Edit</span>
-                        </button>
+                      <td className={`${tdPadding} text-right`} onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailCustomer(customer)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-violet-50 dark:hover:bg-violet-950/40 text-slate-700 dark:text-slate-300 hover:text-violet-600 dark:hover:text-violet-400 text-xs font-semibold transition-colors cursor-pointer"
+                            title="View Full Customer Details"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>View</span>
+                          </button>
+                          <button
+                            onClick={() => {
+                              setSelectedCustomer(customer);
+                              setIsEditModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 text-xs font-semibold transition-colors cursor-pointer"
+                            title="Edit Customer Contact & Address"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -356,6 +372,95 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
           }
         }}
       />
+
+      {/* Customer Full Details Modal */}
+      {detailCustomer && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          onClick={() => setDetailCustomer(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-black">
+                  {(detailCustomer.name || '?').substring(0, 2).toUpperCase()}
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">{detailCustomer.name || 'Customer'}</h3>
+                  <p className="text-xs font-mono text-slate-500 mt-0.5">ID: {detailCustomer.userId || detailCustomer.id}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setDetailCustomer(null)}
+                className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-2">
+                  <span className="font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <User className="h-3.5 w-3.5 text-indigo-500" /> Contact Details
+                  </span>
+                  <div>
+                    <span className="text-slate-400 block">Phone</span>
+                    <span className="font-bold text-slate-900 dark:text-white text-sm">{formatPhone(detailCustomer)}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Email</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 break-all">{detailCustomer.email || '—'}</span>
+                  </div>
+                  {detailCustomer.servicePin && detailCustomer.servicePin !== '—' && (
+                    <div className="inline-flex items-center gap-1 font-mono font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
+                      <KeyRound className="h-3 w-3" /> Service PIN: {detailCustomer.servicePin}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-2">
+                  <span className="font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Receipt className="h-3.5 w-3.5 text-emerald-500" /> Booking Summary
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <span className="text-slate-400 block">Total Jobs</span>
+                      <span className="text-base font-black text-slate-900 dark:text-white">{detailCustomer.totalBookings || 0}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Completed</span>
+                      <span className="text-base font-black text-emerald-600">{detailCustomer.completedBookings || 0}</span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="text-slate-400 block">Total Amount Paid</span>
+                      <span className="text-base font-black text-emerald-700 dark:text-emerald-400">
+                        ₹{Number(detailCustomer.totalSpent || 0).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-4 space-y-1.5">
+                <span className="font-bold uppercase tracking-wider text-slate-400 block">Full Service Address</span>
+                <p className="font-semibold text-slate-800 dark:text-slate-200 leading-relaxed flex items-start gap-1.5">
+                  <MapPin className="h-4 w-4 text-rose-500 shrink-0 mt-0.5" />
+                  <span>{formatAddress(detailCustomer)}</span>
+                </p>
+                {(detailCustomer.city || detailCustomer.pincode) && (
+                  <span className="inline-block text-[11px] text-slate-500">
+                    Area: {detailCustomer.city || '—'} {detailCustomer.pincode ? `(${detailCustomer.pincode})` : ''}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
