@@ -1,10 +1,11 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, UserCircle, MapPin, Phone, Calendar, MessageSquare, Edit3, Copy, Check, Eye, X, User, KeyRound, Receipt } from 'lucide-react';
+import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, UserCircle, MapPin, Phone, Calendar, MessageSquare, Edit3, Copy, Check, Eye, X, User, KeyRound, Receipt, Trash2 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
+import axiosInstance from '../api/axiosInstance';
 import ExportButton from './ExportButton';
 import EditCustomerModal from './EditCustomerModal';
 
-const CustomersTable = ({ customers, onCustomerUpdated }) => {
+const CustomersTable = ({ customers, onCustomerUpdated, onCustomerDeleted }) => {
   const { density } = useTheme();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -17,6 +18,26 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [detailCustomer, setDetailCustomer] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
+
+  const handleDeleteCustomer = async (customer) => {
+    const id = customer.userId || customer.id;
+    if (!id) return;
+    const confirmed = window.confirm(`Delete user "${customer.name || id}" from the admin directory?`);
+    if (!confirmed) return;
+    setDeletingId(id);
+    try {
+      await axiosInstance.delete(`/api/v1/data/users/${encodeURIComponent(id)}`);
+      if (detailCustomer && (detailCustomer.userId || detailCustomer.id) === id) {
+        setDetailCustomer(null);
+      }
+      onCustomerDeleted?.(id);
+    } catch (err) {
+      window.alert(err.response?.data?.error || err.message || 'Failed to delete user');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   useEffect(() => {
     setCurrentPage(1);
@@ -311,6 +332,15 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                             <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomer(customer)}
+                            disabled={deletingId === (customer.userId || customer.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/50 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                            title="Delete Fake/Test User"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </td>

@@ -33,7 +33,7 @@ const Customers = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [showIncomplete, setShowIncomplete] = useState(false);
+  const [onlyComplete, setOnlyComplete] = useState(false);
 
   const fetchCustomers = useCallback(async ({ forceRefresh = false } = {}) => {
     try {
@@ -84,8 +84,12 @@ const Customers = () => {
     );
   };
 
+  const handleCustomerDeleted = (userId) => {
+    setCustomers(prev => prev.filter(c => (c.userId || c.id) !== userId));
+  };
+
   const completeCustomers = useMemo(() => customers.filter(isCompleteUser), [customers]);
-  const displayedCustomers = showIncomplete ? customers : (completeCustomers.length > 0 ? completeCustomers : customers);
+  const displayedCustomers = onlyComplete ? completeCustomers : customers;
 
   const totalCustomers = customers.length;
   const completeCount = completeCustomers.length;
@@ -100,22 +104,22 @@ const Customers = () => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">Users Directory</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Clean, verified customer profiles with contact numbers, full service addresses, and booking history.
+            All registered app users synced from Cognito &amp; DynamoDB with contact numbers, addresses, and booking history.
           </p>
         </div>
 
         <div className="flex items-center gap-3 flex-wrap">
           <button
             type="button"
-            onClick={() => setShowIncomplete(v => !v)}
+            onClick={() => setOnlyComplete(v => !v)}
             className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold border transition-colors cursor-pointer ${
-              showIncomplete
+              onlyComplete
                 ? 'bg-indigo-600 text-white border-indigo-600'
                 : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
             }`}
           >
             <Filter className="h-3.5 w-3.5" />
-            {showIncomplete ? `Showing All (${totalCustomers})` : `Complete Only (${completeCount}/${totalCustomers})`}
+            {onlyComplete ? `Complete Address Only (${completeCount}/${totalCustomers})` : `All Registered Users (${totalCustomers})`}
           </button>
 
           {isOffline && (
@@ -205,6 +209,7 @@ const Customers = () => {
       <CustomersTable
         customers={displayedCustomers}
         onCustomerUpdated={handleCustomerUpdated}
+        onCustomerDeleted={handleCustomerDeleted}
       />
     </div>
   );

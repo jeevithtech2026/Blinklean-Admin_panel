@@ -1,14 +1,15 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle,
-  Clock, XCircle, Building2, UserCheck, Phone, MapPin, MessageSquare, Star, Briefcase, Eye, X, User, Wallet
+  Clock, XCircle, Building2, UserCheck, Phone, MapPin, MessageSquare, Star, Briefcase, Eye, X, User, Wallet, Trash2
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
+import axiosInstance from '../api/axiosInstance';
 import BankDetailsModal from './BankDetailsModal';
 import PartnerVerificationModal from './PartnerVerificationModal';
 import EditPartnerPhoneModal from './EditPartnerPhoneModal';
 
-const PartnerTable = ({ partners }) => {
+const PartnerTable = ({ partners, onPartnerDeleted }) => {
   const { density } = useTheme();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -23,7 +24,24 @@ const PartnerTable = ({ partners }) => {
   const [selectedPhonePartner, setSelectedPhonePartner] = useState(null);
   const [isPhoneModalOpen, setIsPhoneModalOpen] = useState(false);
   const [detailPartner, setDetailPartner] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const [, forceUpdate] = useState(0);
+
+  const handleDeletePartner = async (partner) => {
+    if (!partner?.id) return;
+    const confirmed = window.confirm(`Delete partner "${partner.name || partner.id}" from the partner directory?`);
+    if (!confirmed) return;
+    setDeletingId(partner.id);
+    try {
+      await axiosInstance.delete(`/api/v1/data/partners/${encodeURIComponent(partner.id)}`);
+      if (detailPartner?.id === partner.id) setDetailPartner(null);
+      onPartnerDeleted?.(partner.id);
+    } catch (err) {
+      window.alert(err.response?.data?.error || err.message || 'Failed to delete partner');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   useEffect(() => {
     setCurrentPage(1);
@@ -311,6 +329,15 @@ const PartnerTable = ({ partners }) => {
                           >
                             <UserCheck className="h-3.5 w-3.5" />
                             Verify
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePartner(partner)}
+                            disabled={deletingId === partner.id}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/50 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                            title="Delete Fake/Test Partner"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </td>

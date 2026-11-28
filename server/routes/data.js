@@ -3,8 +3,13 @@ const router = express.Router();
 const { dynamoDB } = require('../config/dynamodb');
 const { ScanCommand, GetCommand, QueryCommand, PutCommand, DeleteCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 
-const { cognitoClient, COGNITO_USER_POOL_ID } = require('../config/cognito');
-const { ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
+const {
+  cognitoClient,
+  COGNITO_USER_POOL_ID,
+  CUSTOMER_COGNITO_USER_POOL_ID,
+  PARTNER_COGNITO_USER_POOL_ID,
+} = require('../config/cognito');
+const { ListUsersCommand, AdminDeleteUserCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const { encrypt, decrypt } = require('../utils/encryption');
 
 // ─── SHARED CACHE & PARALLEL SCAN HELPER ─────────────────────────────────────
@@ -51,8 +56,9 @@ async function safeScanAll(tableName, opts) {
   }
 }
 
-async function fetchCognitoUsersMap() {
-  const cached = scanCache.get('__cognito_users__');
+async function fetchCognitoUsersMap(poolId = CUSTOMER_COGNITO_USER_POOL_ID, { bypassCache = false } = {}) {
+  const cacheKey = `__cognito_users__:${poolId}`;
+  const cached = !bypassCache ? scanCache.get(cacheKey) : null;
   if (cached && Date.now() - cached.ts < 60 * 1000) {
     return cached.items;
   }
@@ -63,13 +69,13 @@ async function fetchCognitoUsersMap() {
     let pages = 0;
     do {
       const cmd = new ListUsersCommand({
-        UserPoolId: COGNITO_USER_POOL_ID,
+        UserPoolId: poolId,
         Limit: 60,
         ...(paginationToken ? { PaginationToken: paginationToken } : {}),
       });
       const res = await Promise.race([
         cognitoClient.send(cmd),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Cognito timeout')), 2500))
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Cognito timeout')), 5000))
       ]);
       for (const u of (res.Users || [])) {
         const attrs = {};
@@ -80,6 +86,9 @@ async function fetchCognitoUsersMap() {
         if (sub) {
           map.set(sub, {
             userId: sub,
+            username: u.Username,
+            userStatus: u.UserStatus || '',
+            enabled: u.Enabled !== false,
             name: attrs.name || attrs.given_name || '',
             email: attrs.email || '',
             phone: attrs.phone_number || '',
@@ -91,12 +100,32 @@ async function fetchCognitoUsersMap() {
       }
       paginationToken = res.PaginationToken;
       pages += 1;
-    } while (paginationToken && pages < 5);
+    } while (paginationToken && pages < 25);
   } catch (err) {
-    console.warn('[Cognito] ListUsers warning:', err.message);
+    console.warn(`[Cognito] ListUsers warning (${poolId}):`, err.message);
   }
-  scanCache.set('__cognito_users__', { ts: Date.now(), items: map });
+  scanCache.set(cacheKey, { ts: Date.now(), items: map });
   return map;
+}
+
+const TEST_PHONE_SET = new Set([
+  '9876543210', '9900112233', '9999999999', '1234567890',
+  '9988776655', '9844001122', '9876543299',
+  '9845111001', '9900111002', '9740111003', '9886111004',
+  '9632111005', '9845111006', '9743111007', '9845111008',
+]);
+
+function isTestOrBotUser({ userId = '', name = '', email = '', phone = '' } = {}) {
+  const uid = String(userId).trim();
+  const nm = String(name).trim().toLowerCase();
+  const em = String(email).trim().toLowerCase();
+  const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
+
+  if (em.endsWith('@cloudtestlabaccounts.com') || /\.\d{5}@gmail\.com$/i.test(em)) return true;
+  if (/^(test_|cust_demo|cust_user|playstore_|CUST-)/i.test(uid)) return true;
+  if (/^(test\b|live test|live scrap test|live playstore|debug test|diag customer|customer app test)/i.test(nm)) return true;
+  if (cleanPhone && TEST_PHONE_SET.has(cleanPhone)) return true;
+  return false;
 }
 
 function parseTimestampMs(raw) {
@@ -136,22 +165,31 @@ function isSkeletonBooking(b) {
 
 // ─── USERS ───────────────────────────────────────────────────────────────────
 
-// GET /api/v1/admin/users - List all users with phone numbers and exact addresses synthesized from DynamoDB Users, Cognito & bookings tables
+// GET /api/v1/admin/users - List all registered users from Customer App Cognito, DynamoDB Users & bookings tables
 router.get('/users', async (req, res) => {
   try {
     const bypassCache = req.query.refresh === 'true';
+    const includeTest = req.query.includeTest === 'true';
 
-    // Fetch Users, bookings, and Cognito profiles in parallel
+    // Fetch Users, bookings, and Customer App Cognito profiles in parallel
     const [rawUsers, rawBookings, cognitoMap] = await Promise.all([
       safeScanAll('Users', { bypassCache }),
       safeScanAll('bookings', { bypassCache }),
-      fetchCognitoUsersMap(),
+      fetchCognitoUsersMap(CUSTOMER_COGNITO_USER_POOL_ID, { bypassCache }),
     ]);
+
+    const deletedUserIds = new Set(
+      rawUsers.filter(u => u.isDeleted).map(u => u.userId || u.id).filter(Boolean)
+    );
 
     const userMap = new Map();
 
-    // 1. Seed from Cognito User Pool
+    // 1. Seed from Customer App Cognito User Pool (Blinklean_customer_app)
     for (const [sub, cUser] of cognitoMap.entries()) {
+      if (deletedUserIds.has(sub)) continue;
+      if (!includeTest && isTestOrBotUser({ userId: sub, name: cUser.name, email: cUser.email, phone: cUser.phone })) {
+        continue;
+      }
       userMap.set(sub, {
         userId: sub,
         name: cUser.name || '',
@@ -161,33 +199,40 @@ router.get('/users', async (req, res) => {
         address: '',
         city: '',
         pincode: '',
-        createdAt: cUser.createdAt || new Date().toISOString(),
-        isVerified: Boolean(cUser.emailVerified || cUser.phoneVerified),
+        createdAt: cUser.createdAt || null,
+        isVerified: Boolean(cUser.emailVerified || cUser.phoneVerified || cUser.userStatus === 'CONFIRMED'),
         totalBookings: 0,
         completedBookings: 0,
         totalSpent: 0,
         lastBookingDate: null,
-        source: 'Cognito'
+        source: 'Cognito_CustomerApp'
       });
     }
 
     // 2. Merge all raw users from Users table
     for (const u of rawUsers) {
       const id = u.userId || u.id;
-      if (!id) continue;
+      if (!id || u.isDeleted || deletedUserIds.has(id)) continue;
       const existing = userMap.get(id) || {};
+      const mergedName = u.name || u.fullName || existing.name || '';
+      const mergedEmail = u.email || existing.email || '';
+      const mergedPhone = u.phone || u.phoneNumber || existing.phone || '';
+      if (!includeTest && isTestOrBotUser({ userId: id, name: mergedName, email: mergedEmail, phone: mergedPhone })) {
+        userMap.delete(id);
+        continue;
+      }
       userMap.set(id, {
         ...existing,
         ...u,
         userId: id,
-        name: u.name || u.fullName || existing.name || '',
-        email: u.email || existing.email || '',
-        phone: u.phone || u.phoneNumber || existing.phone || '',
+        name: mergedName,
+        email: mergedEmail,
+        phone: mergedPhone,
         servicePin: u.servicePin || existing.servicePin || '8842',
         address: u.address || u.location || existing.address || '',
         city: u.city || existing.city || '',
         pincode: u.pincode || existing.pincode || '',
-        createdAt: u.createdAt || u.registrationDate || existing.createdAt || new Date().toISOString(),
+        createdAt: u.createdAt || u.registrationDate || existing.createdAt || null,
         isVerified: Boolean(u.profileComplete || u.isVerified || u.servicePin || u.emailVerified || u.phoneVerified || existing.isVerified),
         totalBookings: existing.totalBookings || 0,
         completedBookings: existing.completedBookings || 0,
@@ -202,9 +247,13 @@ router.get('/users', async (req, res) => {
       if (isSkeletonBooking(b)) continue;
 
       const userId = b.userId || 'guest';
+      if (deletedUserIds.has(userId)) continue;
       const custPhone = b.customerPhone || b.phone || b.CustomerPhone || b.mobile || b.phoneNumber || b.userPhone || '';
       const custName = b.customerName || b.name || b.CustomerName || '';
       const custEmail = b.customerEmail || b.email || '';
+      if (!includeTest && isTestOrBotUser({ userId, name: custName, email: custEmail, phone: custPhone })) {
+        continue;
+      }
       const custAddress = b.formatted_address || b.address || b.pickup_address || b.fullAddress || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '');
       const custPin = b.servicePin || b.otp || '';
       const custPincode = b.pincode || '';
@@ -212,7 +261,7 @@ router.get('/users', async (req, res) => {
       const statusLower = (b.status || '').toLowerCase();
       const isCompleted = statusLower === 'completed';
       const bookingAmount = resolveBookingAmount(b);
-      const isPaid = Boolean((b.paymentId || b.razorpayPaymentId) || (bookingAmount > 0 && !['cancelled', 'failed', 'unfulfilled'].includes(statusLower)));
+      const isPaid = Boolean((b.paymentId || b.razorpayPaymentId) || (bookingAmount > 0 && !['cancelled', 'canceled', 'failed', 'unfulfilled'].includes(statusLower)));
 
       // Match existing user by userId (excluding 'guest') or by normalized 10-digit phone number
       let existing = userId !== 'guest' ? userMap.get(userId) : null;
@@ -245,6 +294,7 @@ router.get('/users', async (req, res) => {
         }
         if (custPincode && !existing.pincode) existing.pincode = custPincode;
         if (custArea && !existing.city) existing.city = custArea;
+        if (!existing.createdAt && b.createdAt) existing.createdAt = b.createdAt;
         existing.totalBookings = (existing.totalBookings || 0) + 1;
         if (isCompleted) existing.completedBookings = (existing.completedBookings || 0) + 1;
         if (isPaid) existing.totalSpent = (existing.totalSpent || 0) + bookingAmount;
@@ -263,7 +313,7 @@ router.get('/users', async (req, res) => {
           address: custAddress || 'Bengaluru',
           city: custArea || 'Bengaluru',
           pincode: custPincode || '',
-          createdAt: b.createdAt || new Date().toISOString(),
+          createdAt: b.createdAt || null,
           isVerified: true,
           totalBookings: 1,
           completedBookings: isCompleted ? 1 : 0,
@@ -282,6 +332,7 @@ router.get('/users', async (req, res) => {
       const cleanAddress = user.address && user.address.trim() ? user.address.trim() : (user.city || '—');
       const hasPhone = cleanPhone.replace(/[^0-9]/g, '').length >= 8;
       const hasRealName = cleanName !== '' && !cleanName.startsWith('Customer-') && !cleanName.startsWith('Customer (') && !cleanName.startsWith('User-') && !cleanName.startsWith('cust_') && cleanName !== 'Anonymous User' && cleanName !== '—';
+      const hasEmail = Boolean(user.email && user.email !== '—' && user.email.includes('@'));
       const hasAddress = cleanAddress !== '—' && cleanAddress !== 'Location Unknown' && cleanAddress.trim() !== '';
 
       return {
@@ -293,29 +344,31 @@ router.get('/users', async (req, res) => {
         servicePin: user.servicePin || '8842',
         isVerified: Boolean(user.isVerified || user.profileComplete || user.servicePin),
         isProfileComplete: Boolean(hasPhone && hasRealName && hasAddress),
+        hasBookingProfile: Boolean(hasPhone && hasRealName && hasAddress),
+        isRegisteredProfile: Boolean(hasRealName && (hasEmail || hasPhone)),
         address: cleanAddress === '—' ? 'Location Unknown' : cleanAddress,
         city: user.city || 'Bengaluru',
         pincode: user.pincode || '',
-        createdAt: user.createdAt || new Date().toISOString(),
+        createdAt: user.createdAt || user.lastBookingDate || null,
         totalBookings: user.totalBookings || 0,
         completedBookings: user.completedBookings || 0,
         totalSpent: user.totalSpent || 0
       };
     });
 
-    // 5. Filter: default returns complete profiles, ?all=true returns all
-    const completedOnly = req.query.all !== 'true';
-    let filteredUsers = completedOnly
+    // 5. Filter: return all registered/real users by default (?completedOnly=true narrows to address-complete only)
+    const completedOnly = req.query.completedOnly === 'true';
+    const filteredUsers = completedOnly
       ? normalizedUsers.filter(u => u.isProfileComplete)
       : normalizedUsers;
 
-    // Sort: Complete profiles with bookings / recent activity first
+    // Sort: Users with bookings first, then registered users by most recent activity / registration
     filteredUsers.sort((a, b) => {
-      if (Boolean(b.isProfileComplete) !== Boolean(a.isProfileComplete)) {
-        return b.isProfileComplete ? 1 : -1;
-      }
       if ((b.totalBookings || 0) !== (a.totalBookings || 0)) {
         return (b.totalBookings || 0) - (a.totalBookings || 0);
+      }
+      if (Boolean(b.isProfileComplete) !== Boolean(a.isProfileComplete)) {
+        return b.isProfileComplete ? 1 : -1;
       }
       return parseTimestampMs(b.lastBookingDate || b.createdAt) - parseTimestampMs(a.lastBookingDate || a.createdAt);
     });
@@ -448,25 +501,54 @@ router.post('/users/register', async (req, res) => {
 
 // ─── PARTNERS ─────────────────────────────────────────────────────────────────
 
-// GET /api/v1/admin/partners - List all registered partners with synthesized earnings, completed services, bank details, and contact numbers
+// GET /api/v1/admin/partners - List all registered partners from Partner App Cognito, DynamoDB Partners, Earnings, Bookings & Shifts
 router.get('/partners', async (req, res) => {
   try {
     const bypassCache = req.query.refresh === 'true';
 
-    // Fetch all 4 partner-related tables in parallel
-    const [rawPartners, rawEarnings, rawBookings, rawShifts] = await Promise.all([
+    // Fetch all 4 partner-related DynamoDB tables + Partner App Cognito User Pool in parallel
+    const [rawPartners, rawEarnings, rawBookings, rawShifts, partnerCognitoMap] = await Promise.all([
       safeScanAll('Partners', { bypassCache }),
       safeScanAll('PartnerEarnings', { bypassCache }),
       safeScanAll('bookings', { bypassCache }),
       safeScanAll('BlinkLean_Shifts', { bypassCache }),
+      fetchCognitoUsersMap(PARTNER_COGNITO_USER_POOL_ID, { bypassCache }),
     ]);
 
+    const TEST_PARTNER_IDS = new Set(['UNASSIGNED', 'Unassigned', 'P-101', 'partner-jeevith']);
+    const deletedPartnerIds = new Set(
+      rawPartners.filter(p => p.isDeleted).map(p => p.id).filter(Boolean)
+    );
     const partnerMap = new Map();
 
-    // 1. Index all partners from Partners table
+    // 0. Seed from Partner App Cognito User Pool (BlinKlean_Partner_App)
+    for (const [sub, cPartner] of partnerCognitoMap.entries()) {
+      if (TEST_PARTNER_IDS.has(sub) || deletedPartnerIds.has(sub)) continue;
+      partnerMap.set(sub, {
+        id: sub,
+        name: (cPartner.name || '').trim(),
+        email: cPartner.email || '',
+        phone: cPartner.phone || '',
+        phoneNumber: cPartner.phone || '',
+        selectedServiceType: 'General Cleaning',
+        category: 'General Cleaning',
+        completedCount: 0,
+        workingHours: 0,
+        earnings: 0,
+        paidAmount: 0,
+        pendingAmount: 0,
+        bankDetails: null,
+        createdAt: cPartner.createdAt || null,
+        isVerified: Boolean(cPartner.emailVerified || cPartner.phoneVerified || cPartner.userStatus === 'CONFIRMED'),
+        source: 'Cognito_PartnerApp'
+      });
+    }
+
+    // 1. Merge all partners from Partners table
     for (const p of rawPartners) {
-      if (!p.id || p.id === 'UNASSIGNED') continue;
-      
+      if (!p.id || TEST_PARTNER_IDS.has(p.id) || p.isDeleted || deletedPartnerIds.has(p.id)) continue;
+
+      const existing = partnerMap.get(p.id) || {};
       let decryptedBank = p.bankDetails;
       if (decryptedBank && decryptedBank.accountNumber) {
         decryptedBank = { ...decryptedBank, accountNumber: decrypt(decryptedBank.accountNumber) };
@@ -475,19 +557,20 @@ router.get('/partners', async (req, res) => {
           accountNumber: p.bankAccountNumber,
           ifscCode: p.ifscCode || '',
           bankName: p.bankName || 'Verified Bank',
-          accountHolderName: p.name || ''
+          accountHolderName: p.name || existing.name || ''
         };
       }
 
-      const rawPhone = p.phoneNumber || p.phone || (p.personalInfo && p.personalInfo.phone) || '';
-      const rawName = (p.name || p.fullName || (p.personalInfo && p.personalInfo.name) || '').trim();
-      const rawSvcType = p.selectedServiceType || (p.personalInfo && p.personalInfo.selectedServiceType) || 'General Cleaning';
+      const rawPhone = p.phoneNumber || p.phone || (p.personalInfo && p.personalInfo.phone) || existing.phone || '';
+      const rawName = (p.name || p.fullName || (p.personalInfo && p.personalInfo.name) || existing.name || '').trim();
+      const rawSvcType = p.selectedServiceType || (p.personalInfo && p.personalInfo.selectedServiceType) || existing.selectedServiceType || 'General Cleaning';
 
       partnerMap.set(p.id, {
+        ...existing,
         ...p,
         id: p.id,
         name: rawName,
-        email: p.email || (p.personalInfo && p.personalInfo.email) || '',
+        email: p.email || (p.personalInfo && p.personalInfo.email) || existing.email || '',
         phoneNumber: rawPhone,
         phone: rawPhone,
         selectedServiceType: rawSvcType,
@@ -498,14 +581,16 @@ router.get('/partners', async (req, res) => {
         paidAmount: 0,
         pendingAmount: 0,
         bankDetails: decryptedBank,
-        source: 'DynamoDB_Partners'
+        createdAt: p.createdAt || p.updatedAt || existing.createdAt || null,
+        cognitoName: existing.name || '',
+        source: existing.source ? `${existing.source}+DynamoDB_Partners` : 'DynamoDB_Partners'
       });
     }
 
     // 2. Enrich from PartnerEarnings table
     for (const e of rawEarnings) {
       const pId = e.parterId || e.partnerId;
-      if (!pId || pId === 'UNASSIGNED') continue;
+      if (!pId || TEST_PARTNER_IDS.has(pId) || deletedPartnerIds.has(pId)) continue;
       let partner = partnerMap.get(pId);
       if (!partner) {
         partner = {
@@ -538,7 +623,7 @@ router.get('/partners', async (req, res) => {
     // 3. Enrich from Bookings table
     for (const b of rawBookings) {
       const pId = b.partnerId;
-      if (!pId || pId === 'UNASSIGNED' || pId === 'Unassigned') continue;
+      if (!pId || TEST_PARTNER_IDS.has(pId) || deletedPartnerIds.has(pId)) continue;
       let partner = partnerMap.get(pId);
       if (!partner) {
         partner = {
@@ -931,21 +1016,33 @@ router.get('/partners/:id/earnings-summary', async (req, res) => {
 router.get('/bookings', async (req, res) => {
   try {
     const bypassCache = req.query.refresh === 'true';
+    const includeTest = req.query.includeTest === 'true';
 
-    const [rawBookings, rawPartners, rawUsers] = await Promise.all([
+    const [rawBookings, rawPartners, rawUsers, customerCognitoMap, partnerCognitoMap] = await Promise.all([
       safeScanAll('bookings', { bypassCache }),
       safeScanAll('Partners', { bypassCache }),
       safeScanAll('Users', { bypassCache }),
+      fetchCognitoUsersMap(CUSTOMER_COGNITO_USER_POOL_ID, { bypassCache }),
+      fetchCognitoUsersMap(PARTNER_COGNITO_USER_POOL_ID, { bypassCache }),
     ]);
 
     const partnerLookup = new Map();
+    for (const [sub, cp] of partnerCognitoMap.entries()) {
+      partnerLookup.set(sub, {
+        name: (cp.name || '').trim(),
+        phone: cp.phone || '',
+        category: '',
+        email: cp.email || '',
+      });
+    }
     for (const p of rawPartners) {
-      if (!p.id || p.id === 'UNASSIGNED') continue;
+      if (!p.id || p.id === 'UNASSIGNED' || p.isDeleted) continue;
+      const existing = partnerLookup.get(p.id) || { name: '', phone: '', category: '', email: '' };
       partnerLookup.set(p.id, {
-        name: (p.name || p.fullName || p.personalInfo?.name || '').trim(),
-        phone: p.phoneNumber || p.phone || p.personalInfo?.phone || '',
-        category: p.selectedServiceType || p.personalInfo?.selectedServiceType || '',
-        email: p.email || p.personalInfo?.email || '',
+        name: (p.name || p.fullName || p.personalInfo?.name || existing.name || '').trim(),
+        phone: p.phoneNumber || p.phone || p.personalInfo?.phone || existing.phone || '',
+        category: p.selectedServiceType || p.personalInfo?.selectedServiceType || existing.category || '',
+        email: p.email || p.personalInfo?.email || existing.email || '',
       });
     }
     for (const b of rawBookings) {
@@ -962,14 +1059,25 @@ router.get('/bookings', async (req, res) => {
     }
 
     const userLookup = new Map();
+    for (const [sub, cu] of customerCognitoMap.entries()) {
+      userLookup.set(sub, cu);
+    }
     for (const u of rawUsers) {
       const uid = u.userId || u.id;
-      if (!uid) continue;
-      userLookup.set(uid, u);
+      if (!uid || u.isDeleted) continue;
+      const existing = userLookup.get(uid) || {};
+      userLookup.set(uid, { ...existing, ...u });
     }
 
     const normalizedBookings = rawBookings
       .filter((b) => !isSkeletonBooking(b))
+      .filter((b) => {
+        if (includeTest) return true;
+        const phone = b.customerPhone || b.phone || '';
+        const name = b.customerName || b.customer || '';
+        const uid = b.userId || '';
+        return !isTestOrBotUser({ userId: uid, name, email: b.customerEmail || b.email || '', phone });
+      })
       .map((b, idx) => {
         const id = b.bookingId || b.id || `BK-${String(idx + 1).padStart(4, '0')}`;
         const userRecord = (b.userId && b.userId !== 'guest') ? userLookup.get(b.userId) : null;
@@ -1803,6 +1911,108 @@ router.get('/razorpay/verify/:paymentId', async (req, res) => {
   } catch (err) {
     console.error('[Razorpay Verify] Error:', err.message);
     res.status(502).json({ success: false, error: err.message });
+  }
+});
+
+// DELETE /api/v1/data/users/:userId - Remove fake/test customer from admin directory (DynamoDB + Cognito/tombstone)
+router.delete('/users/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!userId) return res.status(400).json({ success: false, error: 'userId is required' });
+
+    await dynamoDB.send(new DeleteCommand({
+      TableName: 'Users',
+      Key: { userId },
+    }));
+
+    // Check if user exists in Customer App Cognito; try AdminDeleteUser, fallback to tombstone if read-only IAM
+    let cognitoDeleted = false;
+    try {
+      const cognitoMap = await fetchCognitoUsersMap(CUSTOMER_COGNITO_USER_POOL_ID);
+      const cUser = cognitoMap.get(userId);
+      if (cUser) {
+        try {
+          await cognitoClient.send(new AdminDeleteUserCommand({
+            UserPoolId: CUSTOMER_COGNITO_USER_POOL_ID,
+            Username: cUser.username || userId,
+          }));
+          cognitoDeleted = true;
+        } catch (cognitoErr) {
+          console.warn('[Users/Delete] Cognito delete fallback to tombstone:', cognitoErr.message);
+          await dynamoDB.send(new PutCommand({
+            TableName: 'Users',
+            Item: { userId, isDeleted: true, deletedAt: new Date().toISOString() },
+          }));
+        }
+      }
+    } catch (_) {
+      // ignore cognito check failure
+    }
+
+    invalidateCache('Users', `__cognito_users__:${CUSTOMER_COGNITO_USER_POOL_ID}`);
+    res.json({ success: true, cognitoDeleted, message: `User ${userId} deleted cleanly` });
+  } catch (err) {
+    console.error('[Users/Delete] Error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// DELETE /api/v1/data/partners/:id - Remove fake/test partner from admin directory
+router.delete('/partners/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) return res.status(400).json({ success: false, error: 'Partner id is required' });
+
+    await Promise.allSettled([
+      dynamoDB.send(new DeleteCommand({ TableName: 'Partners', Key: { id } })),
+      dynamoDB.send(new DeleteCommand({ TableName: 'PartnerEarnings', Key: { parterId: id } })),
+    ]);
+
+    try {
+      const cognitoMap = await fetchCognitoUsersMap(PARTNER_COGNITO_USER_POOL_ID);
+      const cPartner = cognitoMap.get(id);
+      if (cPartner) {
+        try {
+          await cognitoClient.send(new AdminDeleteUserCommand({
+            UserPoolId: PARTNER_COGNITO_USER_POOL_ID,
+            Username: cPartner.username || id,
+          }));
+        } catch (cognitoErr) {
+          console.warn('[Partners/Delete] Cognito delete fallback to tombstone:', cognitoErr.message);
+          await dynamoDB.send(new PutCommand({
+            TableName: 'Partners',
+            Item: { id, isDeleted: true, deletedAt: new Date().toISOString() },
+          }));
+        }
+      }
+    } catch (_) {
+      // ignore
+    }
+
+    invalidateCache('Partners', 'PartnerEarnings', `__cognito_users__:${PARTNER_COGNITO_USER_POOL_ID}`);
+    res.json({ success: true, message: `Partner ${id} deleted cleanly` });
+  } catch (err) {
+    console.error('[Partners/Delete] Error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// DELETE /api/v1/data/bookings/:bookingId - Delete a test/fake booking
+router.delete('/bookings/:bookingId', async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    if (!bookingId) return res.status(400).json({ success: false, error: 'bookingId is required' });
+
+    await dynamoDB.send(new DeleteCommand({
+      TableName: 'bookings',
+      Key: { bookingId },
+    }));
+
+    invalidateCache('bookings');
+    res.json({ success: true, message: `Booking ${bookingId} deleted cleanly` });
+  } catch (err) {
+    console.error('[Bookings/Delete] Error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

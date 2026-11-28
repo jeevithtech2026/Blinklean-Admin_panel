@@ -67,6 +67,10 @@ const Bookings = () => {
     return () => clearInterval(timer);
   }, [autoRefresh, fetchBookings]);
 
+  const handleBookingDeleted = (bookingId) => {
+    setBookings((prev) => prev.filter((b) => b.bookingId !== bookingId));
+  };
+
   const filteredBookings = bookings.filter((b) => {
     if (selectedCategory === 'All') return true;
     return classifyServiceCategory(b) === selectedCategory;
@@ -195,7 +199,7 @@ const Bookings = () => {
           <p className="text-sm font-semibold">Querying Live Service Bookings...</p>
         </div>
       ) : (
-        <BookingsTable bookings={filteredBookings} />
+        <BookingsTable bookings={filteredBookings} onBookingDeleted={handleBookingDeleted} />
       )}
     </div>
   );

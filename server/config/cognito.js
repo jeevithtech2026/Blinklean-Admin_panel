@@ -8,9 +8,13 @@ const clientConfig = {
 };
 
 const DEFAULT_USER_POOL_ID = 'ap-south-1_ASeLJoGuQ';
+const DEFAULT_CUSTOMER_USER_POOL_ID = 'ap-south-1_cND29vJXJ';
+const DEFAULT_PARTNER_USER_POOL_ID = 'ap-south-1_yS1VWRSJh';
 const DEFAULT_CLIENT_ID = '4svd4dair2i80eqindrhrpdrou';
 
 let userPoolId = process.env.COGNITO_USER_POOL_ID || DEFAULT_USER_POOL_ID;
+let customerUserPoolId = process.env.CUSTOMER_COGNITO_USER_POOL_ID || DEFAULT_CUSTOMER_USER_POOL_ID;
+let partnerUserPoolId = process.env.PARTNER_COGNITO_USER_POOL_ID || DEFAULT_PARTNER_USER_POOL_ID;
 let clientId = process.env.COGNITO_CLIENT_ID || DEFAULT_CLIENT_ID;
 let clientSecret = process.env.COGNITO_CLIENT_SECRET || '4uq08n31ref8vq73c90ann7rg45m24t9avpfhkng9tmicuq3rk2';
 
@@ -23,6 +27,8 @@ if (fs.existsSync(envPath)) {
   try {
     const envConfig = dotenv.parse(fs.readFileSync(envPath));
     userPoolId = process.env.COGNITO_USER_POOL_ID || envConfig.COGNITO_USER_POOL_ID || userPoolId;
+    customerUserPoolId = process.env.CUSTOMER_COGNITO_USER_POOL_ID || envConfig.CUSTOMER_COGNITO_USER_POOL_ID || customerUserPoolId;
+    partnerUserPoolId = process.env.PARTNER_COGNITO_USER_POOL_ID || envConfig.PARTNER_COGNITO_USER_POOL_ID || partnerUserPoolId;
     clientId = process.env.COGNITO_CLIENT_ID || envConfig.COGNITO_CLIENT_ID || clientId;
     clientSecret = process.env.COGNITO_CLIENT_SECRET !== undefined ? process.env.COGNITO_CLIENT_SECRET : (envConfig.COGNITO_CLIENT_SECRET || clientSecret);
     
@@ -59,6 +65,8 @@ const cognitoClient = new CognitoIdentityProviderClient(clientConfig);
 module.exports = {
   cognitoClient,
   COGNITO_USER_POOL_ID: userPoolId,
+  CUSTOMER_COGNITO_USER_POOL_ID: customerUserPoolId,
+  PARTNER_COGNITO_USER_POOL_ID: partnerUserPoolId,
   COGNITO_CLIENT_ID: clientId,
   COGNITO_CLIENT_SECRET: clientSecret,
 };

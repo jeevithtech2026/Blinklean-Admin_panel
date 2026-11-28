@@ -70,6 +70,10 @@ const Partners = () => {
     fetchPartners();
   }, [fetchPartners]);
 
+  const handlePartnerDeleted = (partnerId) => {
+    setPartners((prev) => prev.filter((p) => p.id !== partnerId));
+  };
+
   const filteredPartners = useMemo(
     () => partners.filter((p) => matchesPartnerCategory(p, selectedCategory)),
     [partners, selectedCategory]
@@ -167,7 +171,7 @@ const Partners = () => {
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Querying Partner Registry...</span>
         </div>
       ) : (
-        <PartnerTable partners={filteredPartners} />
+        <PartnerTable partners={filteredPartners} onPartnerDeleted={handlePartnerDeleted} />
       )}
     </div>
   );

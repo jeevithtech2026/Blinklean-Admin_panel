@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle,
   Clock, XCircle, CreditCard, Calendar, UserCheck, AlertCircle, Recycle,
-  CalendarClock, Phone, MapPin, Eye, X, Tag, Receipt, MessageSquare, User, KeyRound, ShieldCheck, Loader2
+  CalendarClock, Phone, MapPin, Eye, X, Tag, Receipt, MessageSquare, User, KeyRound, ShieldCheck, Loader2, Trash2
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import axiosInstance from '../api/axiosInstance';
@@ -15,7 +15,7 @@ import {
   formatBookingSchedule,
 } from '../utils/dataHelpers';
 
-const BookingsTable = ({ bookings }) => {
+const BookingsTable = ({ bookings, onBookingDeleted }) => {
   const { density } = useTheme();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -25,6 +25,24 @@ const BookingsTable = ({ bookings }) => {
   const [rowsPerPage, setRowsPerPage] = useState(50);
   const [selectedBooking, setSelectedBooking] = useState(null);
   const [rzpVerifyState, setRzpVerifyState] = useState({ loading: false, result: null, error: '' });
+  const [deletingId, setDeletingId] = useState(null);
+
+  const handleDeleteBooking = async (booking) => {
+    const id = booking?.bookingId || booking?.id;
+    if (!id) return;
+    const confirmed = window.confirm(`Delete booking "${id}" (${booking.customerName || 'Customer'})?`);
+    if (!confirmed) return;
+    setDeletingId(id);
+    try {
+      await axiosInstance.delete(`/api/v1/data/bookings/${encodeURIComponent(id)}`);
+      if (selectedBooking?.bookingId === id) setSelectedBooking(null);
+      onBookingDeleted?.(id);
+    } catch (err) {
+      window.alert(err.response?.data?.error || err.message || 'Failed to delete booking');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   useEffect(() => {
     setCurrentPage(1);
@@ -363,19 +381,33 @@ const BookingsTable = ({ bookings }) => {
                         })()}
                       </td>
 
-                      {/* View Details Button */}
+                      {/* Actions */}
                       <td className={`${tdPadding} text-right`}>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedBooking(booking);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-violet-50 dark:hover:bg-violet-950/40 text-slate-700 dark:text-slate-200 hover:text-violet-700 dark:hover:text-violet-300 text-xs font-bold transition-colors cursor-pointer"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                          View
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedBooking(booking);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-violet-50 dark:hover:bg-violet-950/40 text-slate-700 dark:text-slate-200 hover:text-violet-700 dark:hover:text-violet-300 text-xs font-bold transition-colors cursor-pointer"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteBooking(booking);
+                            }}
+                            disabled={deletingId === (booking.bookingId || booking.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/50 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                            title="Delete Test/Fake Booking"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
