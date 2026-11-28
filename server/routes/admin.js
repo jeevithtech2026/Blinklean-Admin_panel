@@ -3,6 +3,22 @@ const router = express.Router();
 const { dynamoDB } = require('../config/dynamodb');
 const { ScanCommand } = require('@aws-sdk/lib-dynamodb');
 
+// Helper: Categorize booking into one of the 5 core service verticals
+function classifyBookingVertical(b) {
+  const combined = `${b.serviceId || ''} ${b.serviceName || ''} ${b.serviceCategory || ''} ${b.subService || ''} ${b.subCategory || ''}`.toLowerCase();
+  if (combined.includes('sump')) return 'sumpCleaning';
+  if ((combined.includes('tank-cleaning') || combined.includes('overhead water tank') || combined.includes('overhead tank') || combined.includes('water tank') || combined.includes('tank clean')) && !combined.includes('fuel tank')) {
+    return 'tankCleaning';
+  }
+  if (combined.includes('vehicle') || combined.includes('car') || combined.includes('bike') || combined.includes('cycle') || combined.includes('wash') || combined.includes('svc-002')) {
+    return 'vehicleCleaning';
+  }
+  if (combined.includes('scrap') || combined.includes('recycl') || combined.includes('svc-005')) {
+    return 'scrapRecycling';
+  }
+  return 'houseCleaning';
+}
+
 // ==============================================================================
 // 1. GET /api/v1/admin/dashboard-summary
 // ==============================================================================
@@ -16,11 +32,10 @@ router.get('/dashboard-summary', async (req, res) => {
     let serviceCompletions = 0;
 
     // Fetch DynamoDB counts in parallel
-    const [custResult, partResult, bookingsResult, servicesResult] = await Promise.all([
+    const [custResult, partResult, bookingsResult] = await Promise.all([
       dynamoDB.send(new ScanCommand({ TableName: 'Users' })),
       dynamoDB.send(new ScanCommand({ TableName: 'Partners' })),
-      dynamoDB.send(new ScanCommand({ TableName: 'bookings' })),
-      dynamoDB.send(new ScanCommand({ TableName: 'Services' }))
+      dynamoDB.send(new ScanCommand({ TableName: 'bookings' }))
     ]);
 
     // Filter only fully completed customer profiles (name, valid phone number, and physical address)
@@ -32,7 +47,7 @@ router.get('/dashboard-summary', async (req, res) => {
     for (const b of (bookingsResult.Items || [])) {
       const p = b.customerPhone || b.phone || '';
       const n = b.customerName || b.name || '';
-      const a = b.address || b.fullAddress || '';
+      const a = b.formatted_address || b.address || b.pickup_address || b.fullAddress || '';
       if (p && n && a) {
         const clean = p.replace(/[^0-9]/g, '').slice(-10);
         if (clean.length >= 10) {
@@ -59,20 +74,45 @@ router.get('/dashboard-summary', async (req, res) => {
     });
 
     customersCount = completedUsers.length;
-    partnersCount = partResult.Count || 0;
+    partnersCount = partResult.Count || (partResult.Items || []).length;
     
     // Filter out skeleton bookings
     const realBookings = (bookingsResult.Items || []).filter(b => 
-      b.customerName && b.customerName.trim() !== '' &&
-      b.status && b.status.trim() !== ''
+      (b.customerName && b.customerName.trim() !== '') ||
+      (b.customerPhone && String(b.customerPhone).trim() !== '') ||
+      (b.serviceName && b.serviceName.trim() !== '')
     );
 
-    // Calculate active bookings based on real data
-    const active = realBookings.filter(b => ['confirmed', 'assigned', 'on-the-way', 'in-progress'].includes((b.status || '').toLowerCase())).length;
-    activeBookings = active;
+    const activeStatuses = new Set(['confirmed', 'assigned', 'on-the-way', 'en route', 'enroute', 'arrived', 'in-progress', 'in progress', 'inprogress', 'open']);
+    activeBookings = realBookings.filter(b => activeStatuses.has((b.status || '').toLowerCase().trim())).length;
 
-    const completed = realBookings.filter(b => (b.status || '').toLowerCase() === 'completed').length;
-    serviceCompletions = completed;
+    const completedBookingsList = realBookings.filter(b => (b.status || '').toLowerCase().trim() === 'completed');
+    serviceCompletions = completedBookingsList.length;
+
+    // Breakdown by service vertical
+    const counts = { vehicleCleaning: 0, scrapRecycling: 0, houseCleaning: 0, tankCleaning: 0, sumpCleaning: 0 };
+    for (const b of completedBookingsList) {
+      counts[classifyBookingVertical(b)] += 1;
+    }
+    const totalCompleted = Math.max(1, serviceCompletions);
+    const pct = (n) => Math.round((n / totalCompleted) * 100);
+
+    // Financials summary computed in the same pass (eliminates duplicate bookings scan on dashboard load)
+    let totalValue = 0;
+    let amountPaid = 0;
+    let pendingSettlement = 0;
+    for (const b of realBookings) {
+      const amt = Number(b.paidAmount ?? b.amountPaid ?? b.finalAmount ?? b.amount ?? b.price ?? b.totalAmount ?? 0) || 0;
+      const st = (b.status || '').toLowerCase().trim();
+      const hasTxn = Boolean(b.paymentId || b.razorpayPaymentId);
+      const isCancelled = ['cancelled', 'canceled', 'failed', 'unfulfilled'].includes(st);
+      totalValue += amt;
+      if (hasTxn || (amt > 0 && !isCancelled && st !== 'pending')) {
+        amountPaid += amt;
+      } else if (st === 'pending') {
+        pendingSettlement += amt;
+      }
+    }
 
     res.status(200).json({
       customers: Number(customersCount).toLocaleString(),
@@ -82,11 +122,24 @@ router.get('/dashboard-summary', async (req, res) => {
       partnersTrend: '+4.2%',
       partnersIsPositive: true,
       bookings: Number(activeBookings).toLocaleString(),
-      bookingsTrend: '-1.8%',
-      bookingsIsPositive: false,
+      bookingsTrend: '+Live',
+      bookingsIsPositive: true,
       completions: Number(serviceCompletions).toLocaleString(),
       completionsTrend: '+8.6%',
       completionsIsPositive: true,
+      serviceBreakdown: {
+        vehicleCleaning: { count: counts.vehicleCleaning, percentage: pct(counts.vehicleCleaning) },
+        scrapRecycling: { count: counts.scrapRecycling, percentage: pct(counts.scrapRecycling) },
+        houseCleaning: { count: counts.houseCleaning, percentage: pct(counts.houseCleaning) },
+        tankCleaning: { count: counts.tankCleaning, percentage: pct(counts.tankCleaning) },
+        sumpCleaning: { count: counts.sumpCleaning, percentage: pct(counts.sumpCleaning) },
+        total: serviceCompletions,
+      },
+      financials: {
+        totalValue,
+        amountPaid,
+        pendingSettlement,
+      },
     });
 
   } catch (error) {

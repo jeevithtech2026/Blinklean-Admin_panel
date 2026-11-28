@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, Briefcase, Tag } from 'lucide-react';
+import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, Tag, CheckCircle } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 
 const ServicesTable = ({ services }) => {
@@ -9,7 +9,7 @@ const ServicesTable = ({ services }) => {
   const [sortField, setSortField] = useState(null);
   const [sortDirection, setSortDirection] = useState(null);
   const [currentPage, setCurrentPage] = useState(1);
-  const [rowsPerPage, setRowsPerPage] = useState(10);
+  const [rowsPerPage, setRowsPerPage] = useState(25);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -20,6 +20,8 @@ const ServicesTable = ({ services }) => {
     if (!query) return services;
     return services.filter((s) =>
       (s.category || '').toLowerCase().includes(query) ||
+      (s.displayName || '').toLowerCase().includes(query) ||
+      (s.description || '').toLowerCase().includes(query) ||
       (s.serviceId || '').toLowerCase().includes(query)
     );
   }, [services, searchQuery]);
@@ -63,7 +65,7 @@ const ServicesTable = ({ services }) => {
 
   const isCompact = density === 'compact';
   const thPadding = isCompact ? 'px-4 py-2.5 text-[10px]' : 'px-6 py-4 text-xs';
-  const tdPadding = isCompact ? 'px-4 py-2' : 'px-6 py-4';
+  const tdPadding = isCompact ? 'px-4 py-2.5' : 'px-6 py-4';
   const bodyTextSize = isCompact ? 'text-xs' : 'text-sm';
   const avatarSize = isCompact ? 'h-7 w-7 text-xs rounded-lg' : 'h-9 w-9 text-sm rounded-xl';
 
@@ -74,7 +76,7 @@ const ServicesTable = ({ services }) => {
         <Search className="h-4.5 w-4.5 text-slate-400 dark:text-slate-500 shrink-0" />
         <input
           type="text"
-          placeholder="Search services by category or ID..."
+          placeholder="Search services by category, name, description, or ID..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           className="w-full bg-transparent text-sm text-slate-700 dark:text-slate-350 outline-none placeholder-slate-400 dark:placeholder-slate-600"
@@ -91,18 +93,18 @@ const ServicesTable = ({ services }) => {
                   <div className="flex items-center gap-1.5 cursor-pointer">Service ID {renderSortIndicator('serviceId')}</div>
                 </th>
                 <th className={thPadding} onClick={() => handleSort('category')}>
-                  <div className="flex items-center gap-1.5 cursor-pointer">Category {renderSortIndicator('category')}</div>
+                  <div className="flex items-center gap-1.5 cursor-pointer">Category & Details {renderSortIndicator('category')}</div>
                 </th>
                 <th className={thPadding} onClick={() => handleSort('price')}>
-                  <div className="flex items-center gap-1.5 cursor-pointer">Base Price {renderSortIndicator('price')}</div>
+                  <div className="flex items-center gap-1.5 cursor-pointer">Base Price / Tiers {renderSortIndicator('price')}</div>
                 </th>
+                <th className={thPadding}>Status</th>
               </tr>
             </thead>
             <tbody className={`divide-y divide-slate-100 dark:divide-slate-800 ${bodyTextSize}`}>
               {paginatedServices.length > 0 ? (
                 paginatedServices.map((service) => (
                   <tr key={service.serviceId || Math.random()} className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors">
-                    {/* Service ID */}
                     <td className={tdPadding}>
                       <div className="flex items-center gap-3">
                         <div className={`flex items-center justify-center bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-100 dark:border-cyan-900/40 text-cyan-600 dark:text-cyan-400 ${avatarSize}`}>
@@ -111,21 +113,36 @@ const ServicesTable = ({ services }) => {
                         <span className="font-mono font-bold text-slate-700 dark:text-slate-300 text-xs">{service.serviceId || 'N/A'}</span>
                       </div>
                     </td>
-                    {/* Category */}
+
                     <td className={tdPadding}>
-                      <div className="font-bold text-slate-900 dark:text-white leading-tight">{service.category || 'Unnamed Service'}</div>
+                      <div className="font-bold text-slate-900 dark:text-white leading-tight">{service.category || service.displayName || 'Unnamed Service'}</div>
+                      {service.description && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-md">{service.description}</p>
+                      )}
                     </td>
-                    {/* Price */}
+
                     <td className={tdPadding}>
                       <div className="font-extrabold text-slate-900 dark:text-white">
-                        {service.price ? new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(service.price) : 'Price Variable'}
+                        {Number(service.price) > 0
+                          ? `From ${new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(service.price)}`
+                          : 'Free / Custom Quote'}
                       </div>
+                      {service.pricingTiers && (
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5">{service.pricingTiers}</p>
+                      )}
+                    </td>
+
+                    <td className={tdPadding}>
+                      <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-100 dark:border-emerald-900/40 capitalize">
+                        <CheckCircle className="h-3 w-3" />
+                        {service.status || 'active'}
+                      </span>
                     </td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan="3" className="px-6 py-12 text-center text-slate-400 dark:text-slate-500">
+                  <td colSpan="4" className="px-6 py-12 text-center text-slate-400 dark:text-slate-500">
                     <div className="flex flex-col items-center gap-3">
                       <ShieldAlert className="h-9 w-9 text-slate-300 dark:text-slate-700" />
                       <h4 className="text-sm font-bold text-slate-800 dark:text-slate-300">No records found</h4>
@@ -149,7 +166,7 @@ const ServicesTable = ({ services }) => {
               onChange={(e) => { setRowsPerPage(Number(e.target.value)); setCurrentPage(1); }}
               className="bg-transparent font-bold text-slate-700 dark:text-slate-350 outline-none cursor-pointer border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-lg"
             >
-              {[5, 10, 25, 50].map((size) => (
+              {[10, 25, 50].map((size) => (
                 <option key={size} value={size} className="bg-white dark:bg-slate-900">{size} rows</option>
               ))}
             </select>

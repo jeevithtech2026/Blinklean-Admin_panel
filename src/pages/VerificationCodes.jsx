@@ -35,7 +35,7 @@ const VerificationCodes = () => {
   const categories = [
     { id: 'House Cleaning', label: 'House Cleaning', icon: Home, color: 'text-blue-500' },
     { id: 'Vehicle Cleaning', label: 'Vehicle Cleaning', icon: Car, color: 'text-violet-500' },
-    { id: 'Scrap and Recycling', label: 'Scrap and Recycling (Manager Only)', icon: Recycle, color: 'text-emerald-500' }
+    { id: 'Scrap and Recycling', label: 'Scrap, Tank & Sump Cleaning (Manager Only)', icon: Recycle, color: 'text-emerald-500' }
   ];
 
   const fetchCodes = useCallback(async () => {

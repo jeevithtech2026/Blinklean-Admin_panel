@@ -5,7 +5,8 @@ import SystemHealthBanner from '../components/SystemHealthBanner';
 import SettingsPanel from '../components/SettingsPanel';
 import { 
   LayoutDashboard, Users, UserCheck, Calendar,
-  Wallet, ShieldCheck, LogOut, Menu, X, Bell, User, Search, ChevronRight
+  Wallet, ShieldCheck, LogOut, Menu, X, Bell, User, Search, ChevronRight,
+  Briefcase, IndianRupee
 } from 'lucide-react';
 
 const DashboardLayout = () => {
@@ -17,7 +18,7 @@ const DashboardLayout = () => {
   const [isSearchFocused, setIsSearchFocused] = useState(false);
 
   // Clean, focused navigation containing exactly what is needed
-  const navSections = [
+  const navSections = useMemo(() => [
     {
       title: 'Operations & Management',
       items: [
@@ -25,16 +26,18 @@ const DashboardLayout = () => {
         { name: 'Users', path: '/dashboard/customers', icon: Users, badge: 'Users' },
         { name: 'Partner Management', path: '/dashboard/partners', icon: UserCheck, badge: 'Partners' },
         { name: 'Service Bookings', path: '/dashboard/bookings', icon: Calendar, badge: 'Bookings' },
+        { name: 'Service Catalog', path: '/dashboard/services', icon: Briefcase },
         { name: 'Verification Codes', path: '/dashboard/verification-codes', icon: ShieldCheck },
       ]
     },
     {
       title: 'Finance & Accounts',
       items: [
+        { name: 'Financials & Payments', path: '/dashboard/financials', icon: IndianRupee },
         { name: 'Partner Payouts', path: '/dashboard/payouts', icon: Wallet },
       ]
     }
-  ];
+  ], []);
 
   // Flattened items for global search
   const allNavItems = useMemo(() => {

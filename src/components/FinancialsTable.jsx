@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle, Clock, XCircle, CreditCard, Receipt } from 'lucide-react';
+import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle, Clock, XCircle, CreditCard, Receipt, Tag } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import ExportButton from './ExportButton';
+import { formatInr } from '../utils/dataHelpers';
 
 const FinancialsTable = ({ bookings }) => {
   const { density } = useTheme();
@@ -10,26 +11,24 @@ const FinancialsTable = ({ bookings }) => {
   const [sortField, setSortField] = useState(null);
   const [sortDirection, setSortDirection] = useState(null);
   const [currentPage, setCurrentPage] = useState(1);
-  const [rowsPerPage, setRowsPerPage] = useState(10);
+  const [rowsPerPage, setRowsPerPage] = useState(25);
 
   useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, bookings.length]);
 
-  const getStatusBadge = (status) => {
-    const s = (status || '').toLowerCase();
-    switch (s) {
-      case 'confirmed':
-      case 'completed':
-        return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-emerald-50 text-emerald-700 border-emerald-100"><CheckCircle className="h-3 w-3" />Paid</span>;
-      case 'pending':
-        return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-amber-50 text-amber-700 border-amber-100"><Clock className="h-3 w-3" />Pending</span>;
-      case 'cancelled':
-      case 'failed':
-        return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-rose-50 text-rose-700 border-rose-100"><XCircle className="h-3 w-3" />Refunded / Failed</span>;
-      default:
-        return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-slate-50 text-slate-600 border-slate-100"><Clock className="h-3 w-3" />{status || 'Unknown'}</span>;
+  const getStatusBadge = (booking) => {
+    const s = (booking.status || '').toLowerCase();
+    if (booking.isPaid) {
+      return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-100 dark:border-emerald-900/40"><CheckCircle className="h-3 w-3" />Paid</span>;
     }
+    if (['cancelled', 'canceled', 'failed', 'unfulfilled'].includes(s)) {
+      return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border-rose-100 dark:border-rose-900/40"><XCircle className="h-3 w-3" />Cancelled / Refunded</span>;
+    }
+    if (Number(booking.amount || 0) === 0) {
+      return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"><CheckCircle className="h-3 w-3" />Free Pickup</span>;
+    }
+    return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border-amber-100 dark:border-amber-900/40"><Clock className="h-3 w-3" />Pending</span>;
   };
 
   const filteredBookings = useMemo(() => {
@@ -39,6 +38,7 @@ const FinancialsTable = ({ bookings }) => {
       (b.customerName || '').toLowerCase().includes(query) ||
       (b.bookingId || '').toLowerCase().includes(query) ||
       (b.paymentId || b.razorpayPaymentId || '').toLowerCase().includes(query) ||
+      (b.couponCode || '').toLowerCase().includes(query) ||
       (b.paymentMethod || '').toLowerCase().includes(query)
     );
   }, [bookings, searchQuery]);
@@ -48,7 +48,7 @@ const FinancialsTable = ({ bookings }) => {
     return [...filteredBookings].sort((a, b) => {
       let valA = a[sortField];
       let valB = b[sortField];
-      
+
       if (sortField === 'amount') {
         valA = Number(valA) || 0;
         valB = Number(valB) || 0;
@@ -85,10 +85,11 @@ const FinancialsTable = ({ bookings }) => {
       Booking_ID: b.bookingId,
       Customer_Name: b.customerName,
       Service: b.serviceName,
-      Amount: b.amount || 0,
+      Exact_Amount_Paid: b.amount || 0,
+      Coupon_Code: b.couponCode || 'None',
       Payment_Method: b.paymentMethod || 'Unknown',
       Razorpay_Payment_ID: b.paymentId || b.razorpayPaymentId || 'N/A',
-      Payment_Status: b.status,
+      Payment_Status: b.isPaid ? 'Paid' : b.status,
       Date: b.date || b.createdAt || ''
     }));
   };
@@ -107,7 +108,7 @@ const FinancialsTable = ({ bookings }) => {
           <Search className="h-4.5 w-4.5 text-slate-400 dark:text-slate-500 shrink-0" />
           <input
             type="text"
-            placeholder="Search by ID, Name, or Razorpay ID..."
+            placeholder="Search by ID, Name, Coupon, or Razorpay ID..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full sm:w-80 bg-transparent text-sm text-slate-700 dark:text-slate-350 outline-none placeholder-slate-400 dark:placeholder-slate-600"
@@ -124,10 +125,10 @@ const FinancialsTable = ({ bookings }) => {
               <tr className="bg-slate-50/75 dark:bg-slate-850/50 border-b border-slate-100 dark:border-slate-800 font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider select-none">
                 <th className={thPadding}>Booking Details</th>
                 <th className={thPadding} onClick={() => handleSort('amount')}>
-                  <div className="flex items-center gap-1.5 cursor-pointer">Amount Collected {renderSortIndicator('amount')}</div>
+                  <div className="flex items-center gap-1.5 cursor-pointer">Exact Amount Paid {renderSortIndicator('amount')}</div>
                 </th>
                 <th className={thPadding}>Payment Method</th>
-                <th className={thPadding}>Razorpay/Txn ID</th>
+                <th className={thPadding}>Razorpay / Txn ID</th>
                 <th className={thPadding} onClick={() => handleSort('status')}>
                   <div className="flex items-center gap-1.5 cursor-pointer">Payment Status {renderSortIndicator('status')}</div>
                 </th>
@@ -154,8 +155,13 @@ const FinancialsTable = ({ bookings }) => {
                     </td>
                     <td className={tdPadding}>
                       <div className="font-extrabold text-slate-900 dark:text-white">
-                        {new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(booking.amount || 0)}
+                        {formatInr(booking.amount, { decimals: 2 })}
                       </div>
+                      {booking.couponCode && (
+                        <span className="inline-flex items-center gap-0.5 mt-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[9px] font-bold border border-violet-200/60 dark:border-violet-800">
+                          <Tag className="h-2.5 w-2.5" /> Coupon: {booking.couponCode}
+                        </span>
+                      )}
                     </td>
                     <td className={tdPadding}>
                       <div className="flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300">
@@ -169,7 +175,7 @@ const FinancialsTable = ({ bookings }) => {
                         {booking.paymentId || booking.razorpayPaymentId || <span className="text-slate-400 italic">N/A</span>}
                       </div>
                     </td>
-                    <td className={tdPadding}>{getStatusBadge(booking.status)}</td>
+                    <td className={tdPadding}>{getStatusBadge(booking)}</td>
                   </tr>
                 ))
               ) : (
@@ -198,7 +204,7 @@ const FinancialsTable = ({ bookings }) => {
               onChange={(e) => { setRowsPerPage(Number(e.target.value)); setCurrentPage(1); }}
               className="bg-transparent font-bold text-slate-700 dark:text-slate-350 outline-none cursor-pointer border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-lg"
             >
-              {[5, 10, 25, 50].map((size) => (
+              {[10, 25, 50].map((size) => (
                 <option key={size} value={size} className="bg-white dark:bg-slate-900">{size} rows</option>
               ))}
             </select>

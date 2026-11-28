@@ -3,70 +3,215 @@ const router = express.Router();
 const { dynamoDB } = require('../config/dynamodb');
 const { ScanCommand, GetCommand, QueryCommand, PutCommand, DeleteCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 
-const { CognitoIdentityProviderClient, ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
+const { cognitoClient, COGNITO_USER_POOL_ID } = require('../config/cognito');
+const { ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const { encrypt, decrypt } = require('../utils/encryption');
+
+// ─── SHARED CACHE & PARALLEL SCAN HELPER ─────────────────────────────────────
+const SCAN_CACHE_TTL_MS = 20 * 1000;
+const scanCache = new Map();
+
+function invalidateCache(...tableNames) {
+  for (const name of tableNames) {
+    scanCache.delete(name);
+  }
+}
+
+async function scanAll(tableName, { bypassCache = false } = {}) {
+  if (!bypassCache) {
+    const cached = scanCache.get(tableName);
+    if (cached && Date.now() - cached.ts < SCAN_CACHE_TTL_MS) {
+      return cached.items;
+    }
+  }
+
+  const items = [];
+  let exclusiveStartKey;
+  do {
+    const res = await dynamoDB.send(new ScanCommand({
+      TableName: tableName,
+      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    }));
+    if (res.Items && res.Items.length > 0) {
+      items.push(...res.Items);
+    }
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  scanCache.set(tableName, { ts: Date.now(), items });
+  return items;
+}
+
+async function safeScanAll(tableName, opts) {
+  try {
+    return await scanAll(tableName, opts);
+  } catch (err) {
+    console.warn(`[DynamoDB] ${tableName} scan warning:`, err.message);
+    return [];
+  }
+}
+
+async function fetchCognitoUsersMap() {
+  const cached = scanCache.get('__cognito_users__');
+  if (cached && Date.now() - cached.ts < 60 * 1000) {
+    return cached.items;
+  }
+
+  const map = new Map();
+  try {
+    let paginationToken;
+    let pages = 0;
+    do {
+      const cmd = new ListUsersCommand({
+        UserPoolId: COGNITO_USER_POOL_ID,
+        Limit: 60,
+        ...(paginationToken ? { PaginationToken: paginationToken } : {}),
+      });
+      const res = await Promise.race([
+        cognitoClient.send(cmd),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Cognito timeout')), 2500))
+      ]);
+      for (const u of (res.Users || [])) {
+        const attrs = {};
+        for (const a of (u.Attributes || [])) {
+          attrs[a.Name] = a.Value;
+        }
+        const sub = attrs.sub || u.Username;
+        if (sub) {
+          map.set(sub, {
+            userId: sub,
+            name: attrs.name || attrs.given_name || '',
+            email: attrs.email || '',
+            phone: attrs.phone_number || '',
+            emailVerified: attrs.email_verified === 'true',
+            phoneVerified: attrs.phone_number_verified === 'true',
+            createdAt: u.UserCreateDate ? new Date(u.UserCreateDate).toISOString() : null,
+          });
+        }
+      }
+      paginationToken = res.PaginationToken;
+      pages += 1;
+    } while (paginationToken && pages < 5);
+  } catch (err) {
+    console.warn('[Cognito] ListUsers warning:', err.message);
+  }
+  scanCache.set('__cognito_users__', { ts: Date.now(), items: map });
+  return map;
+}
+
+function parseTimestampMs(raw) {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  const parsed = new Date(s).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function resolveBookingAmount(b) {
+  const candidates = [b.paidAmount, b.amountPaid, b.finalAmount, b.amount, b.price, b.totalAmount];
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && val !== '' && !Number.isNaN(Number(val))) {
+      return Number(val);
+    }
+  }
+  return 0;
+}
+
+function isSkeletonBooking(b) {
+  const hasCustomer = Boolean(
+    (b.customerName && String(b.customerName).trim() && !String(b.customerName).startsWith('Registered Customer')) ||
+    (b.customer && String(b.customer).trim()) ||
+    (b.customerPhone && String(b.customerPhone).replace(/\D/g, '').length >= 6) ||
+    (b.phone && String(b.phone).replace(/\D/g, '').length >= 6)
+  );
+  const hasService = Boolean(b.serviceName || b.serviceCategory || b.service || b.title);
+  const hasAddress = Boolean(b.formatted_address || b.address || b.pickup_address || b.fullAddress);
+  const hasAmount = resolveBookingAmount(b) > 0;
+  const hasPayment = Boolean(b.paymentId || b.razorpayPaymentId || b.razorpayOrderId);
+  return !hasCustomer && !hasService && !hasAddress && !hasAmount && !hasPayment;
+}
 
 // ─── USERS ───────────────────────────────────────────────────────────────────
 
-// GET /api/v1/admin/users - List all users with phone numbers and exact addresses synthesized from DynamoDB Users & bookings tables
+// GET /api/v1/admin/users - List all users with phone numbers and exact addresses synthesized from DynamoDB Users, Cognito & bookings tables
 router.get('/users', async (req, res) => {
   try {
-    // 1. Fetch all raw users from Users table
-    let rawUsers = [];
-    try {
-      const result = await dynamoDB.send(new ScanCommand({ TableName: 'Users' }));
-      rawUsers = result.Items || [];
-    } catch (usersScanErr) {
-      console.warn('[Users] Users table scan warning:', usersScanErr.message);
-    }
+    const bypassCache = req.query.refresh === 'true';
 
-    // 2. Fetch all bookings to extract customer contact numbers, full physical addresses, and service activity
-    let rawBookings = [];
-    try {
-      const bookingsResult = await dynamoDB.send(new ScanCommand({ TableName: 'bookings' }));
-      rawBookings = bookingsResult.Items || [];
-    } catch (bookingsScanErr) {
-      console.warn('[Users] Bookings table scan warning:', bookingsScanErr.message);
-    }
+    // Fetch Users, bookings, and Cognito profiles in parallel
+    const [rawUsers, rawBookings, cognitoMap] = await Promise.all([
+      safeScanAll('Users', { bypassCache }),
+      safeScanAll('bookings', { bypassCache }),
+      fetchCognitoUsersMap(),
+    ]);
 
     const userMap = new Map();
 
-    // 3. Index all users from Users table
-    for (const u of rawUsers) {
-      const id = u.userId || u.id;
-      if (!id) continue;
-      userMap.set(id, {
-        ...u,
-        userId: id,
-        name: u.name || u.fullName || '',
-        email: u.email || '',
-        phone: u.phone || u.phoneNumber || '',
-        servicePin: u.servicePin || '8842',
-        address: u.address || u.location || '',
-        city: u.city || '',
-        pincode: u.pincode || '',
-        createdAt: u.createdAt || u.registrationDate || new Date().toISOString(),
-        isVerified: Boolean(u.profileComplete || u.isVerified || u.servicePin || u.emailVerified || u.phoneVerified),
+    // 1. Seed from Cognito User Pool
+    for (const [sub, cUser] of cognitoMap.entries()) {
+      userMap.set(sub, {
+        userId: sub,
+        name: cUser.name || '',
+        email: cUser.email || '',
+        phone: cUser.phone || '',
+        servicePin: '8842',
+        address: '',
+        city: '',
+        pincode: '',
+        createdAt: cUser.createdAt || new Date().toISOString(),
+        isVerified: Boolean(cUser.emailVerified || cUser.phoneVerified),
         totalBookings: 0,
         completedBookings: 0,
+        totalSpent: 0,
         lastBookingDate: null,
-        source: 'DynamoDB_Users'
+        source: 'Cognito'
       });
     }
 
-    // 4. Enrich and extract all users from bookings table
+    // 2. Merge all raw users from Users table
+    for (const u of rawUsers) {
+      const id = u.userId || u.id;
+      if (!id) continue;
+      const existing = userMap.get(id) || {};
+      userMap.set(id, {
+        ...existing,
+        ...u,
+        userId: id,
+        name: u.name || u.fullName || existing.name || '',
+        email: u.email || existing.email || '',
+        phone: u.phone || u.phoneNumber || existing.phone || '',
+        servicePin: u.servicePin || existing.servicePin || '8842',
+        address: u.address || u.location || existing.address || '',
+        city: u.city || existing.city || '',
+        pincode: u.pincode || existing.pincode || '',
+        createdAt: u.createdAt || u.registrationDate || existing.createdAt || new Date().toISOString(),
+        isVerified: Boolean(u.profileComplete || u.isVerified || u.servicePin || u.emailVerified || u.phoneVerified || existing.isVerified),
+        totalBookings: existing.totalBookings || 0,
+        completedBookings: existing.completedBookings || 0,
+        totalSpent: existing.totalSpent || 0,
+        lastBookingDate: existing.lastBookingDate || null,
+        source: existing.source ? `${existing.source}+DynamoDB_Users` : 'DynamoDB_Users'
+      });
+    }
+
+    // 3. Enrich and extract all users from bookings table
     for (const b of rawBookings) {
+      if (isSkeletonBooking(b)) continue;
+
       const userId = b.userId || 'guest';
       const custPhone = b.customerPhone || b.phone || b.CustomerPhone || b.mobile || b.phoneNumber || b.userPhone || '';
       const custName = b.customerName || b.name || b.CustomerName || '';
-      const custAddress = b.address || b.fullAddress || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '');
+      const custEmail = b.customerEmail || b.email || '';
+      const custAddress = b.formatted_address || b.address || b.pickup_address || b.fullAddress || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '');
       const custPin = b.servicePin || b.otp || '';
       const custPincode = b.pincode || '';
       const custArea = b.serviceArea || '';
-      const isCompleted = (b.status || '').toLowerCase() === 'completed';
+      const statusLower = (b.status || '').toLowerCase();
+      const isCompleted = statusLower === 'completed';
+      const bookingAmount = resolveBookingAmount(b);
+      const isPaid = Boolean((b.paymentId || b.razorpayPaymentId) || (bookingAmount > 0 && !['cancelled', 'failed', 'unfulfilled'].includes(statusLower)));
 
-      // Match existing user by userId or by normalized 10-digit phone number
-      let existing = userMap.get(userId);
+      // Match existing user by userId (excluding 'guest') or by normalized 10-digit phone number
+      let existing = userId !== 'guest' ? userMap.get(userId) : null;
       const cClean = custPhone ? custPhone.replace(/[^0-9]/g, '').slice(-10) : '';
       if (!existing && cClean && cClean.length >= 10) {
         for (const [, uObj] of userMap.entries()) {
@@ -82,6 +227,9 @@ router.get('/users', async (req, res) => {
         if (!existing.name || existing.name.startsWith('Customer-') || existing.name.startsWith('Customer (')) {
           if (custName && !custName.startsWith('Customer-')) existing.name = custName;
         }
+        if (!existing.email || existing.email === '—') {
+          if (custEmail) existing.email = custEmail;
+        }
         if (!existing.phone || existing.phone === '—' || existing.phone === '') {
           if (custPhone) existing.phone = custPhone;
         }
@@ -95,16 +243,17 @@ router.get('/users', async (req, res) => {
         if (custArea && !existing.city) existing.city = custArea;
         existing.totalBookings = (existing.totalBookings || 0) + 1;
         if (isCompleted) existing.completedBookings = (existing.completedBookings || 0) + 1;
-        if (b.createdAt && (!existing.lastBookingDate || new Date(b.createdAt) > new Date(existing.lastBookingDate))) {
+        if (isPaid) existing.totalSpent = (existing.totalSpent || 0) + bookingAmount;
+        if (b.createdAt && (!existing.lastBookingDate || parseTimestampMs(b.createdAt) > parseTimestampMs(existing.lastBookingDate))) {
           existing.lastBookingDate = b.createdAt;
         }
       } else {
-        // Create user entry from booking
-        const newId = userId !== 'guest' ? userId : (`cust_${custPhone ? custPhone.replace(/[^0-9]/g, '') : Math.random().toString(36).slice(2, 8)}`);
+        // Create user entry from booking (grouped by phone for guest bookings so same customer isn't duplicated)
+        const newId = userId !== 'guest' ? userId : (`cust_${cClean || Math.random().toString(36).slice(2, 8)}`);
         userMap.set(newId, {
           userId: newId,
           name: custName || (custPhone ? `Customer (${custPhone.slice(-4)})` : `Customer-${newId.slice(0, 6)}`),
-          email: b.customerEmail || b.email || '—',
+          email: custEmail || '—',
           phone: custPhone || '—',
           servicePin: custPin || '8842',
           address: custAddress || 'Bengaluru',
@@ -114,59 +263,58 @@ router.get('/users', async (req, res) => {
           isVerified: true,
           totalBookings: 1,
           completedBookings: isCompleted ? 1 : 0,
+          totalSpent: isPaid ? bookingAmount : 0,
           lastBookingDate: b.createdAt || null,
           source: 'DynamoDB_Bookings'
         });
       }
     }
 
-    // 5. Final normalization and intelligent sorting
+    // 4. Final normalization and intelligent sorting
     const normalizedUsers = Array.from(userMap.values()).map(user => {
       const id = user.userId || user.id || 'N/A';
+      const cleanName = user.name && user.name.trim() ? user.name.trim() : (user.email && user.email !== '—' ? user.email.split('@')[0] : (user.phone && user.phone !== '—' ? `Customer (${user.phone.slice(-4)})` : `Customer-${id.slice(0, 6)}`));
+      const cleanPhone = user.phone || '—';
+      const cleanAddress = user.address && user.address.trim() ? user.address.trim() : (user.city || '—');
+      const hasPhone = cleanPhone.replace(/[^0-9]/g, '').length >= 8;
+      const hasRealName = cleanName !== '' && !cleanName.startsWith('Customer-') && !cleanName.startsWith('Customer (') && !cleanName.startsWith('User-') && !cleanName.startsWith('cust_') && cleanName !== 'Anonymous User' && cleanName !== '—';
+      const hasAddress = cleanAddress !== '—' && cleanAddress !== 'Location Unknown' && cleanAddress.trim() !== '';
+
       return {
         ...user,
         userId: id,
-        name: user.name && user.name.trim() ? user.name.trim() : (user.email && user.email !== '—' ? user.email.split('@')[0] : (user.phone && user.phone !== '—' ? `Customer (${user.phone.slice(-4)})` : `Customer-${id.slice(0, 6)}`)),
+        name: cleanName,
         email: user.email || '—',
-        phone: user.phone || '—',
+        phone: cleanPhone,
         servicePin: user.servicePin || '8842',
         isVerified: Boolean(user.isVerified || user.profileComplete || user.servicePin),
-        address: user.address && user.address.trim() ? user.address.trim() : (user.city || 'Bengaluru'),
+        isProfileComplete: Boolean(hasPhone && hasRealName && hasAddress),
+        address: cleanAddress === '—' ? 'Location Unknown' : cleanAddress,
         city: user.city || 'Bengaluru',
         pincode: user.pincode || '',
         createdAt: user.createdAt || new Date().toISOString(),
         totalBookings: user.totalBookings || 0,
-        completedBookings: user.completedBookings || 0
+        completedBookings: user.completedBookings || 0,
+        totalSpent: user.totalSpent || 0
       };
     });
 
-    // 6. Filter: ONLY return fully completed customer profiles (Real name, contact phone, and exact physical address)
+    // 5. Filter: default returns complete profiles, ?all=true returns all
     const completedOnly = req.query.all !== 'true';
-    let filteredUsers = normalizedUsers;
+    let filteredUsers = completedOnly
+      ? normalizedUsers.filter(u => u.isProfileComplete)
+      : normalizedUsers;
 
-    if (completedOnly) {
-      filteredUsers = normalizedUsers.filter(u => {
-        const cleanDigits = (u.phone || '').replace(/[^0-9]/g, '');
-        const hasPhone = cleanDigits.length >= 8;
-        const hasRealName = u.name && 
-                            u.name.trim() !== '' && 
-                            !u.name.startsWith('Customer-') && 
-                            !u.name.startsWith('Customer (') && 
-                            !u.name.startsWith('User-') && 
-                            !u.name.startsWith('cust_') &&
-                            u.name !== 'Anonymous User' &&
-                            u.name !== '—';
-        const hasAddress = u.address && 
-                           u.address !== '—' && 
-                           u.address.trim() !== '' && 
-                           u.address !== 'Location Unknown';
-        
-        return hasPhone && hasRealName && hasAddress;
-      });
-    }
-
-    // Sort: Customers with highest booking activity and detailed addresses first
-    filteredUsers.sort((a, b) => (b.totalBookings || 0) - (a.totalBookings || 0));
+    // Sort: Complete profiles with bookings / recent activity first
+    filteredUsers.sort((a, b) => {
+      if (Boolean(b.isProfileComplete) !== Boolean(a.isProfileComplete)) {
+        return b.isProfileComplete ? 1 : -1;
+      }
+      if ((b.totalBookings || 0) !== (a.totalBookings || 0)) {
+        return (b.totalBookings || 0) - (a.totalBookings || 0);
+      }
+      return parseTimestampMs(b.lastBookingDate || b.createdAt) - parseTimestampMs(a.lastBookingDate || a.createdAt);
+    });
 
     res.json({ success: true, count: filteredUsers.length, data: filteredUsers, isFilteredCompletedOnly: completedOnly });
   } catch (err) {
@@ -299,37 +447,15 @@ router.post('/users/register', async (req, res) => {
 // GET /api/v1/admin/partners - List all registered partners with synthesized earnings, completed services, bank details, and contact numbers
 router.get('/partners', async (req, res) => {
   try {
-    let rawPartners = [];
-    try {
-      const result = await dynamoDB.send(new ScanCommand({ TableName: 'Partners' }));
-      rawPartners = result.Items || [];
-    } catch (err) {
-      console.warn('[Partners] Partners table scan warning:', err.message);
-    }
+    const bypassCache = req.query.refresh === 'true';
 
-    let rawEarnings = [];
-    try {
-      const earningsResult = await dynamoDB.send(new ScanCommand({ TableName: 'PartnerEarnings' }));
-      rawEarnings = earningsResult.Items || [];
-    } catch (err) {
-      console.warn('[Partners] PartnerEarnings table scan warning:', err.message);
-    }
-
-    let rawBookings = [];
-    try {
-      const bookingsResult = await dynamoDB.send(new ScanCommand({ TableName: 'bookings' }));
-      rawBookings = bookingsResult.Items || [];
-    } catch (err) {
-      console.warn('[Partners] Bookings table scan warning:', err.message);
-    }
-
-    let rawShifts = [];
-    try {
-      const shiftsResult = await dynamoDB.send(new ScanCommand({ TableName: 'BlinkLean_Shifts' }));
-      rawShifts = shiftsResult.Items || [];
-    } catch (err) {
-      console.warn('[Partners] Shifts table scan warning:', err.message);
-    }
+    // Fetch all 4 partner-related tables in parallel
+    const [rawPartners, rawEarnings, rawBookings, rawShifts] = await Promise.all([
+      safeScanAll('Partners', { bypassCache }),
+      safeScanAll('PartnerEarnings', { bypassCache }),
+      safeScanAll('bookings', { bypassCache }),
+      safeScanAll('BlinkLean_Shifts', { bypassCache }),
+    ]);
 
     const partnerMap = new Map();
 
@@ -349,15 +475,19 @@ router.get('/partners', async (req, res) => {
         };
       }
 
+      const rawPhone = p.phoneNumber || p.phone || (p.personalInfo && p.personalInfo.phone) || '';
+      const rawName = (p.name || p.fullName || (p.personalInfo && p.personalInfo.name) || '').trim();
+      const rawSvcType = p.selectedServiceType || (p.personalInfo && p.personalInfo.selectedServiceType) || 'General Cleaning';
+
       partnerMap.set(p.id, {
         ...p,
         id: p.id,
-        name: p.name || p.fullName || (p.personalInfo && p.personalInfo.name) || '',
+        name: rawName,
         email: p.email || (p.personalInfo && p.personalInfo.email) || '',
-        phoneNumber: p.phoneNumber || p.phone || (p.personalInfo && p.personalInfo.phone) || '',
-        phone: p.phoneNumber || p.phone || (p.personalInfo && p.personalInfo.phone) || '',
-        selectedServiceType: p.selectedServiceType || (p.personalInfo && p.personalInfo.selectedServiceType) || 'General Cleaning',
-        category: p.selectedServiceType || (p.personalInfo && p.personalInfo.selectedServiceType) || 'General Cleaning',
+        phoneNumber: rawPhone,
+        phone: rawPhone,
+        selectedServiceType: rawSvcType,
+        category: rawSvcType,
         completedCount: Number(p.totalCompletedServices || p.completedOrders || 0),
         workingHours: Number(p.totalWorkingHours || 0),
         earnings: 0,
@@ -376,7 +506,7 @@ router.get('/partners', async (req, res) => {
       if (!partner) {
         partner = {
           id: pId,
-          name: e.partnerName || `Partner (${pId.slice(0, 6)})`,
+          name: (e.partnerName || `Partner (${pId.slice(0, 6)})`).trim(),
           email: '',
           phone: '',
           phoneNumber: '',
@@ -409,7 +539,7 @@ router.get('/partners', async (req, res) => {
       if (!partner) {
         partner = {
           id: pId,
-          name: b.partnerName || `Partner (${pId.slice(0, 6)})`,
+          name: (b.partnerName || `Partner (${pId.slice(0, 6)})`).trim(),
           email: '',
           phone: b.partnerPhone || '',
           phoneNumber: b.partnerPhone || '',
@@ -426,7 +556,7 @@ router.get('/partners', async (req, res) => {
         partnerMap.set(pId, partner);
       }
       if (!partner.name || partner.name.startsWith('Partner (')) {
-        if (b.partnerName) partner.name = b.partnerName;
+        if (b.partnerName) partner.name = b.partnerName.trim();
       }
       if (!partner.phone && b.partnerPhone) {
         partner.phone = b.partnerPhone;
@@ -447,7 +577,7 @@ router.get('/partners', async (req, res) => {
       const partner = partnerMap.get(pId);
       if (partner) {
         if ((!partner.name || partner.name.startsWith('Partner (')) && s.partnerName) {
-          partner.name = s.partnerName;
+          partner.name = s.partnerName.trim();
         }
       }
     }
@@ -535,6 +665,33 @@ router.get('/partners', async (req, res) => {
     res.json({ success: true, count: partnersList.length, data: partnersList });
   } catch (err) {
     console.error('[Partners] Scan error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// PUT /api/v1/data/partners/:id/contact - Update partner contact phone number
+router.put('/partners/:id/contact', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const phone = (req.body.phoneNumber || req.body.phone || '').toString().trim();
+    if (!phone) {
+      return res.status(400).json({ success: false, error: 'Phone number is required' });
+    }
+
+    await dynamoDB.send(new UpdateCommand({
+      TableName: 'Partners',
+      Key: { id },
+      UpdateExpression: 'SET phoneNumber = :phone, phone = :phone, updatedAt = :updatedAt',
+      ExpressionAttributeValues: {
+        ':phone': phone,
+        ':updatedAt': new Date().toISOString()
+      }
+    }));
+
+    invalidateCache('Partners');
+    res.json({ success: true, message: 'Partner contact number updated successfully' });
+  } catch (err) {
+    console.error('[Partners] Contact Update error:', err.message);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -766,28 +923,98 @@ router.get('/partners/:id/earnings-summary', async (req, res) => {
 
 // ─── BOOKINGS ─────────────────────────────────────────────────────────────────
 
-// GET /api/v1/admin/bookings - List all bookings
+// GET /api/v1/admin/bookings - List all bookings enriched with customer & partner details and exact amount paid
 router.get('/bookings', async (req, res) => {
   try {
-    const result = await dynamoDB.send(new ScanCommand({ TableName: 'bookings' }));
-    
-    // Normalize all booking items so no records are improperly dropped
-    const normalizedBookings = (result.Items || []).map((b, idx) => {
-      const id = b.bookingId || b.id || `BK-${String(idx + 1).padStart(4, '0')}`;
-      return {
-        ...b,
-        bookingId: id,
-        customerName: b.customerName || b.customer || b.userName || b.name || 'Registered Customer',
-        customerPhone: b.customerPhone || b.phone || b.phoneNumber || '—',
-        serviceName: b.serviceName || b.service || b.title || 'General Cleaning',
-        subService: b.subService || b.description || '',
-        amount: Number(b.amount || b.price || b.totalAmount || 0),
-        status: (b.status || 'pending').toLowerCase(),
-        date: b.date || b.bookingDate || (b.createdAt ? new Date(b.createdAt).toISOString().split('T')[0] : 'Today'),
-        time: b.time || b.slot || '10:00 AM',
-        paymentMethod: b.paymentMethod || b.paymentMode || 'Online / Card',
-        createdAt: b.createdAt || new Date().toISOString()
-      };
+    const bypassCache = req.query.refresh === 'true';
+
+    const [rawBookings, rawPartners, rawUsers] = await Promise.all([
+      safeScanAll('bookings', { bypassCache }),
+      safeScanAll('Partners', { bypassCache }),
+      safeScanAll('Users', { bypassCache }),
+    ]);
+
+    const partnerLookup = new Map();
+    for (const p of rawPartners) {
+      if (!p.id || p.id === 'UNASSIGNED') continue;
+      partnerLookup.set(p.id, {
+        name: (p.name || p.fullName || p.personalInfo?.name || '').trim(),
+        phone: p.phoneNumber || p.phone || p.personalInfo?.phone || '',
+        category: p.selectedServiceType || p.personalInfo?.selectedServiceType || '',
+        email: p.email || p.personalInfo?.email || '',
+      });
+    }
+
+    const userLookup = new Map();
+    for (const u of rawUsers) {
+      const uid = u.userId || u.id;
+      if (!uid) continue;
+      userLookup.set(uid, u);
+    }
+
+    const normalizedBookings = rawBookings
+      .filter((b) => !isSkeletonBooking(b))
+      .map((b, idx) => {
+        const id = b.bookingId || b.id || `BK-${String(idx + 1).padStart(4, '0')}`;
+        const userRecord = (b.userId && b.userId !== 'guest') ? userLookup.get(b.userId) : null;
+        const partnerId = (b.partnerId && b.partnerId !== 'UNASSIGNED' && b.partnerId !== 'Unassigned') ? b.partnerId : '';
+        const partnerRecord = partnerId ? partnerLookup.get(partnerId) : null;
+
+        const resolvedAmount = resolveBookingAmount(b);
+        const statusLower = (b.status || 'pending').toLowerCase().trim();
+        const paymentId = b.paymentId || b.razorpayPaymentId || '';
+        const isPaid = Boolean(paymentId || (resolvedAmount > 0 && !['cancelled', 'canceled', 'failed', 'unfulfilled', 'pending'].includes(statusLower)));
+
+        const resolvedPartnerName = (b.assignedPartnerName || b.partnerName || partnerRecord?.name || '').trim();
+        const resolvedPartnerPhone = (b.assignedPartnerPhone || b.partnerPhone || partnerRecord?.phone || '').trim();
+
+        const resolvedCustomerName = (b.customerName || b.customer || b.userName || b.name || userRecord?.name || userRecord?.fullName || 'Registered Customer').trim();
+        const resolvedCustomerPhone = (b.customerPhone || b.phone || b.phoneNumber || b.mobile || b.userPhone || userRecord?.phone || userRecord?.phoneNumber || '—').toString().trim();
+        const resolvedAddress = (b.formatted_address || b.address || b.pickup_address || b.fullAddress || userRecord?.address || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '') || '—').toString().trim();
+
+        const resolvedCreatedAt = b.createdAt || b.updatedAt || b.jobCompletedAt || b.jobStartedAt || '';
+
+        return {
+          ...b,
+          bookingId: id,
+          customerName: resolvedCustomerName,
+          customerPhone: resolvedCustomerPhone,
+          customerEmail: b.customerEmail || b.email || userRecord?.email || '',
+          address: resolvedAddress,
+          formatted_address: resolvedAddress,
+          serviceArea: b.serviceArea || userRecord?.city || '',
+          pincode: b.pincode || userRecord?.pincode || '',
+          servicePin: b.servicePin || b.otp || userRecord?.servicePin || '',
+          serviceName: b.serviceName || b.serviceCategory || b.service || b.title || 'General Cleaning',
+          subService: b.subService || b.subCategory || b.description || '',
+          partnerId: b.partnerId || 'UNASSIGNED',
+          partnerName: resolvedPartnerName,
+          partnerPhone: resolvedPartnerPhone,
+          assignedPartnerName: resolvedPartnerName,
+          assignedPartnerPhone: resolvedPartnerPhone,
+          assignedPartnerCategory: partnerRecord?.category || '',
+          amount: resolvedAmount,
+          paidAmount: resolvedAmount,
+          isPaid,
+          paymentId,
+          razorpayOrderId: b.razorpayOrderId || '',
+          couponCode: b.couponCode || '',
+          payout: Number(b.payout ?? resolvedAmount) || 0,
+          predictedPrice: Number(b.predictedPrice ?? b.predicted_price ?? 0) || 0,
+          status: statusLower,
+          rawStatus: b.status || 'pending',
+          date: b.date || b.bookingDate || (resolvedCreatedAt ? resolvedCreatedAt.split('T')[0] : 'Today'),
+          time: b.time || b.slot || b.startTime || '10:00 AM',
+          paymentMethod: b.paymentMethod || b.paymentMode || (paymentId ? 'Razorpay / Online' : 'Cash / Free Pickup'),
+          createdAt: resolvedCreatedAt
+        };
+      });
+
+    // Sort newest bookings first so live customer bookings always appear at the top
+    normalizedBookings.sort((a, b) => {
+      const tA = parseTimestampMs(a.createdAt || a.updatedAt);
+      const tB = parseTimestampMs(b.createdAt || b.updatedAt);
+      return tB - tA;
     });
 
     res.json({ success: true, count: normalizedBookings.length, data: normalizedBookings });
@@ -883,11 +1110,45 @@ router.get('/partner-schedules/:partnerId', async (req, res) => {
 
 // ─── SERVICES ─────────────────────────────────────────────────────────────────
 
-// GET /api/v1/admin/services - List all services
+const DEFAULT_CORE_SERVICES = [
+  {
+    serviceId: 'SVC-006',
+    category: 'Overhead Water Tank Cleaning',
+    categoryName: 'Overhead Water Tank Cleaning',
+    displayName: 'Tank Cleaning',
+    price: '2499',
+    pricingTiers: 'Up to 2,000L: ₹2,499 | 2K–5K L: ₹3,499 | Above 5K L: ₹4,449',
+    status: 'active',
+    description: 'Safe, certified rooftop water tank draining, pressure scrubbing, and potable-grade disinfection.'
+  },
+  {
+    serviceId: 'SVC-007',
+    category: 'Sump Cleaning',
+    categoryName: 'Sump Cleaning',
+    displayName: 'Sump Cleaning',
+    price: '2999',
+    pricingTiers: 'Up to 5,000L: ₹2,999 | 5K–10K L: ₹3,999 | 10K–15K L: ₹4,999 | Above 15K L: Custom',
+    status: 'active',
+    description: 'Complete underground sump draining, high-pressure jet wash, sludge removal, and eco-safe sanitisation.'
+  }
+];
+
+// GET /api/v1/admin/services - List all services (ensuring Sump & Tank Cleaning are always present)
 router.get('/services', async (req, res) => {
   try {
-    const result = await dynamoDB.send(new ScanCommand({ TableName: 'Services' }));
-    res.json({ success: true, count: result.Count, data: result.Items });
+    const bypassCache = req.query.refresh === 'true';
+    const items = await safeScanAll('Services', { bypassCache });
+    const existingIds = new Set(items.map(s => (s.serviceId || '').toUpperCase()));
+    const existingCats = new Set(items.map(s => (s.category || s.categoryName || '').toLowerCase()));
+
+    const merged = [...items];
+    for (const def of DEFAULT_CORE_SERVICES) {
+      if (!existingIds.has(def.serviceId) && !existingCats.has(def.category.toLowerCase())) {
+        merged.push(def);
+      }
+    }
+
+    res.json({ success: true, count: merged.length, data: merged });
   } catch (err) {
     console.error('[Services] Scan error:', err.message);
     res.status(500).json({ success: false, error: err.message });
@@ -1188,10 +1449,31 @@ router.get('/verification-codes', async (req, res) => {
   }
 });
 
+// Helper: Normalize category strings to prevent mismatches
+function normalizeServiceCategory(cat) {
+  if (!cat) return '';
+  const s = cat.toString().toLowerCase().trim();
+  if (s.includes('sump')) return 'Sump Cleaning';
+  if ((s.includes('tank') || s.includes('svc-006')) && !s.includes('fuel')) return 'Overhead Water Tank Cleaning';
+  if (s.includes('vehicle') || s.includes('car') || s.includes('bike') || s.includes('svc-002')) return 'Vehicle Cleaning';
+  if (s.includes('house') || s.includes('home') || s.includes('svc-001')) return 'House Cleaning';
+  if (s.includes('scrap') || s.includes('recycl') || s.includes('svc-005')) return 'Scrap and Recycling';
+  return cat.toString().trim();
+}
+
+function isCategoryCompatible(codeCategoryNorm, requestedCategoryNorm) {
+  if (codeCategoryNorm === requestedCategoryNorm) return true;
+  const scrapAndTankSump = new Set(['Scrap and Recycling', 'Overhead Water Tank Cleaning', 'Sump Cleaning']);
+  if (scrapAndTankSump.has(codeCategoryNorm) && scrapAndTankSump.has(requestedCategoryNorm)) {
+    return true;
+  }
+  return false;
+}
+
 // POST /api/v1/data/verification-codes/validate - Validate a verification code (deleted immediately upon use)
 router.post('/verification-codes/validate', async (req, res) => {
   try {
-    const { code, category } = req.body;
+    const { code, category, partnerId } = req.body;
     
     if (!code || !category) {
       return res.status(400).json({ success: false, error: 'Code and category are required' });
@@ -1224,11 +1506,17 @@ router.post('/verification-codes/validate', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Verification code has expired (30-minute validity exceeded)' });
     }
     
-    if (record.category !== category) {
-      return res.status(400).json({ success: false, error: `This code is not valid for ${category} registration` });
+    const codeCategoryNorm = normalizeServiceCategory(record.category || record.serviceScope);
+    const requestedCategoryNorm = normalizeServiceCategory(category);
+
+    if (!isCategoryCompatible(codeCategoryNorm, requestedCategoryNorm)) {
+      return res.status(400).json({
+        success: false,
+        error: `This code is scoped for ${codeCategoryNorm}, but partner category is ${requestedCategoryNorm}`
+      });
     }
     
-    if (record.status !== 'active') {
+    if (record.status !== 'active' && record.isRedeemed === true) {
       // Auto-delete inactive/used code
       await dynamoDB.send(new DeleteCommand({
         TableName: 'VerificationCodes',
@@ -1237,6 +1525,31 @@ router.post('/verification-codes/validate', async (req, res) => {
       return res.status(400).json({ success: false, error: 'This verification code has already been used or expired' });
     }
     
+    // Promote partner status in DynamoDB if partnerId or targetUserId is provided
+    const targetUserId = partnerId || record.targetUserId || record.partnerId;
+    if (targetUserId) {
+      for (const table of ['Partners', 'BlinkLean_Partners']) {
+        try {
+          await dynamoDB.send(new UpdateCommand({
+            TableName: table,
+            Key: { id: targetUserId },
+            UpdateExpression: 'SET #status = :active, kycStatus = :approved, isLocked = :unlocked, verificationStatus = :verified, updatedAt = :ts',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':active': 'active',
+              ':approved': 'approved',
+              ':unlocked': false,
+              ':verified': 'VERIFIED',
+              ':ts': new Date().toISOString()
+            }
+          }));
+          console.log(`[VerificationCodes] Auto-promoted partner ${targetUserId} to ACTIVE in ${table}`);
+        } catch (err) {
+          console.warn(`[VerificationCodes] Could not promote partner in ${table}:`, err.message);
+        }
+      }
+    }
+
     // Delete immediately once used from DynamoDB table
     await dynamoDB.send(new DeleteCommand({
       TableName: 'VerificationCodes',
@@ -1245,7 +1558,7 @@ router.post('/verification-codes/validate', async (req, res) => {
     
     console.log(`[VerificationCodes] Code ${record.code} successfully validated and deleted from database.`);
     
-    res.json({ success: true, message: 'Verification successful. Code consumed and removed.' });
+    res.json({ success: true, message: 'Verification successful. Code consumed and partner activated.' });
   } catch (err) {
     console.error('[VerificationCodes] Validate error:', err.message);
     res.status(500).json({ success: false, error: err.message });

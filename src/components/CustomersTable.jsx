@@ -181,6 +181,11 @@ const CustomersTable = ({ customers, onCustomerUpdated }) => {
                                   {customer.totalBookings} {customer.totalBookings === 1 ? 'Job' : 'Jobs'}
                                 </span>
                               )}
+                              {Number(customer.totalSpent || 0) > 0 && (
+                                <span className="inline-flex items-center rounded-md bg-emerald-50 dark:bg-emerald-950/30 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-900/30">
+                                  Paid ₹{Number(customer.totalSpent).toLocaleString('en-IN')}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-2 mt-1">
                               <span className="text-[10px] font-mono font-semibold text-slate-500">ID: {customer.userId || customer.id || 'N/A'}</span>

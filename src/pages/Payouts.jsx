@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Wallet, AlertTriangle, Loader2, RefreshCw, Users, CheckCircle2, TrendingUp, Clock, Calendar, Sparkles, Layers } from 'lucide-react';
 import PayoutTable from '../components/PayoutTable';
-import axiosInstance from '../api/axiosInstance';
+import { fetchCachedEndpoint, getCachedValue } from '../utils/dataHelpers';
 
 // Baseline AWS registered partners dataset with weekly and total lifetime earnings
 const fallbackPartners = [
@@ -21,33 +21,32 @@ const fallbackPartners = [
 ];
 
 const Payouts = () => {
-  const [partners, setPartners] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cached = getCachedValue('/api/v1/data/partners');
+  const [partners, setPartners] = useState(() => cached?.data || []);
+  const [loading, setLoading] = useState(!cached?.data);
   const [errorMsg, setErrorMsg] = useState('');
   const [lastActionToast, setLastActionToast] = useState(null);
 
-  const fetchPartners = useCallback(async () => {
+  const fetchPartners = useCallback(async (forceRefresh = false) => {
     try {
-      setLoading(true);
+      if (partners.length === 0) setLoading(true);
       setErrorMsg('');
 
-      const response = await axiosInstance.get('/api/v1/data/partners');
+      const responseData = await fetchCachedEndpoint('/api/v1/data/partners', { forceRefresh });
 
-      if (response.data?.data && response.data.data.length > 0) {
-        console.log('[Payouts] Successfully retrieved registered partners from AWS:', response.data);
-        setPartners(response.data.data);
-      } else {
-        console.log('[Payouts] Using fallback AWS partners dataset.');
+      if (responseData?.data && responseData.data.length > 0) {
+        setPartners(responseData.data);
+      } else if (partners.length === 0) {
         setPartners(fallbackPartners);
       }
     } catch (error) {
       console.warn(`[Payouts API Error] failed to fetch partners from AWS.`, error.message);
       setErrorMsg(`Gateway Connection Warning: ${error.message || 'Offline'}. Displaying baseline AWS partner financials.`);
-      setPartners(fallbackPartners);
+      if (partners.length === 0) setPartners(fallbackPartners);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [partners.length]);
 
   useEffect(() => {
     fetchPartners();
