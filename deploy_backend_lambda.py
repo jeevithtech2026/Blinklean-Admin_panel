@@ -29,7 +29,7 @@ def deploy_lambda():
     size_mb = os.path.getsize(lambda_zip) / (1024 * 1024)
     print(f'Lambda zip created: {lambda_zip} ({size_mb:.2f} MB)')
 
-    cmd = 'aws lambda update-function-code --function-name blinklean-admin-backend-s-AdminAggregationFunction-xQhJXa8Ju593 --zip-file fileb://server_lambda.zip --region ap-south-1 --output json'
+    cmd = 'aws lambda update-function-code --function-name blinklean-admin-backend-api --zip-file fileb://server_lambda.zip --region ap-south-1 --output json'
     print('Updating AWS Lambda code...')
     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
     if result.returncode == 0:
