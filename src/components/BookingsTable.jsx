@@ -2,10 +2,18 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle,
   Clock, XCircle, CreditCard, Calendar, UserCheck, AlertCircle, Recycle,
-  CalendarClock, Phone, MapPin, Eye, X, Tag, Receipt, MessageSquare, User, KeyRound
+  CalendarClock, Phone, MapPin, Eye, X, Tag, Receipt, MessageSquare, User, KeyRound, ShieldCheck, Loader2
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
-import { classifyServiceCategory, formatInr, parseBookingTimestamp } from '../utils/dataHelpers';
+import axiosInstance from '../api/axiosInstance';
+import {
+  classifyServiceCategory,
+  formatInr,
+  parseBookingTimestamp,
+  formatIstDateTime,
+  formatRelativeTime,
+  formatBookingSchedule,
+} from '../utils/dataHelpers';
 
 const BookingsTable = ({ bookings }) => {
   const { density } = useTheme();
@@ -16,41 +24,29 @@ const BookingsTable = ({ bookings }) => {
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(50);
   const [selectedBooking, setSelectedBooking] = useState(null);
+  const [rzpVerifyState, setRzpVerifyState] = useState({ loading: false, result: null, error: '' });
 
   useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, bookings.length]);
 
-  const formatDate = (booking) => {
-    const raw = booking.date || booking.serviceDate || booking.createdAt;
-    if (!raw) return '—';
-    if (String(raw).toLowerCase() === 'today') {
-      return new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-    }
-    try {
-      const parsed = new Date(raw);
-      if (!isNaN(parsed.getTime())) {
-        return parsed.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-      }
-    } catch {
-      // fallback
-    }
-    return raw;
-  };
+  useEffect(() => {
+    setRzpVerifyState({ loading: false, result: null, error: '' });
+  }, [selectedBooking?.id]);
 
-  const formatCreatedAt = (createdAt) => {
-    if (!createdAt) return null;
+  const handleVerifyRazorpay = async (paymentId) => {
+    if (!paymentId) return;
+    setRzpVerifyState({ loading: true, result: null, error: '' });
     try {
-      const parsed = new Date(createdAt);
-      if (!isNaN(parsed.getTime())) {
-        const date = parsed.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-        const time = parsed.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
-        return { date, time };
-      }
-    } catch {
-      // ignore
+      const res = await axiosInstance.get(`/api/v1/data/razorpay/verify/${encodeURIComponent(paymentId)}`);
+      setRzpVerifyState({ loading: false, result: res.data?.data || null, error: '' });
+    } catch (err) {
+      setRzpVerifyState({
+        loading: false,
+        result: null,
+        error: err.response?.data?.message || err.message || 'Verification failed',
+      });
     }
-    return null;
   };
 
   const getStatusBadge = (status) => {
@@ -324,24 +320,42 @@ const BookingsTable = ({ bookings }) => {
 
                       {/* Schedule Date & Time */}
                       <td className={tdPadding}>
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 text-xs">
-                          <Calendar className="h-3.5 w-3.5 text-slate-400" />
-                          {formatDate(booking)}
-                        </div>
-                        <div className="text-[10px] text-slate-400 mt-0.5 ml-5">{booking.time || '—'}</div>
+                        {(() => {
+                          const schedule = formatBookingSchedule(booking);
+                          return (
+                            <>
+                              <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 text-xs">
+                                <Calendar className="h-3.5 w-3.5 text-slate-400" />
+                                {schedule.date}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 ml-5">
+                                {schedule.time}
+                              </div>
+                            </>
+                          );
+                        })()}
                       </td>
 
                       {/* Booked On */}
                       <td className={tdPadding}>
                         {(() => {
-                          const created = formatCreatedAt(booking.createdAt);
+                          const rawCreated = booking.createdAt || booking.updatedAt;
+                          const created = formatIstDateTime(rawCreated, { includeSeconds: true });
+                          const relative = formatRelativeTime(rawCreated);
                           return created ? (
                             <div>
                               <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 text-xs">
                                 <CalendarClock className="h-3.5 w-3.5 text-violet-400" />
                                 {created.date}
                               </div>
-                              <div className="text-[10px] text-violet-500 dark:text-violet-400 font-semibold mt-0.5 ml-5">{created.time}</div>
+                              <div className="text-[10px] text-violet-600 dark:text-violet-400 font-semibold mt-0.5 ml-5">
+                                {created.time}
+                              </div>
+                              {relative && (
+                                <div className="text-[10px] text-slate-400 mt-0.5 ml-5">
+                                  {relative}
+                                </div>
+                              )}
                             </div>
                           ) : (
                             <span className="text-slate-400">—</span>
@@ -498,11 +512,73 @@ const BookingsTable = ({ bookings }) => {
                 </div>
               </div>
 
+              {/* Exact IST Booking Timeline */}
+              {(() => {
+                const bookedIst = formatIstDateTime(selectedBooking.createdAt || selectedBooking.updatedAt, { includeSeconds: true });
+                const scheduleIst = formatBookingSchedule(selectedBooking);
+                const startedIst = formatIstDateTime(selectedBooking.startedAt, { includeSeconds: true });
+                const completedIst = formatIstDateTime(selectedBooking.completedAt, { includeSeconds: true });
+                return (
+                  <div className="rounded-xl border border-violet-100 dark:border-violet-900/40 bg-violet-50/40 dark:bg-violet-950/20 p-4 space-y-2.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-violet-700 dark:text-violet-400 flex items-center gap-1.5">
+                      <CalendarClock className="h-3.5 w-3.5" /> Exact Booking Timeline (IST)
+                    </span>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                      <div>
+                        <span className="text-slate-500 block">Booked At</span>
+                        <span className="font-bold text-slate-900 dark:text-white block">
+                          {bookedIst ? `${bookedIst.date}` : '—'}
+                        </span>
+                        <span className="text-[11px] font-semibold text-violet-600 dark:text-violet-400">
+                          {bookedIst ? bookedIst.time : ''}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Scheduled Slot</span>
+                        <span className="font-bold text-slate-900 dark:text-white block">{scheduleIst.date}</span>
+                        <span className="text-[11px] text-slate-600 dark:text-slate-300">{scheduleIst.time}</span>
+                      </div>
+                      {startedIst && (
+                        <div>
+                          <span className="text-slate-500 block">Job Started</span>
+                          <span className="font-bold text-slate-900 dark:text-white block">{startedIst.date}</span>
+                          <span className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">{startedIst.time}</span>
+                        </div>
+                      )}
+                      {completedIst && (
+                        <div>
+                          <span className="text-slate-500 block">Job Completed</span>
+                          <span className="font-bold text-slate-900 dark:text-white block">{completedIst.date}</span>
+                          <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">{completedIst.time}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Payment & Exact Amount Card */}
               <div className="rounded-xl border border-emerald-100 dark:border-emerald-900/40 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 space-y-2.5">
-                <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-                  <Receipt className="h-3.5 w-3.5" /> Exact Payment Breakdown
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                    <Receipt className="h-3.5 w-3.5" /> Exact Payment Breakdown
+                  </span>
+                  {(selectedBooking.paymentId || selectedBooking.razorpayPaymentId) && (
+                    <button
+                      type="button"
+                      onClick={() => handleVerifyRazorpay(selectedBooking.paymentId || selectedBooking.razorpayPaymentId)}
+                      disabled={rzpVerifyState.loading}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer"
+                    >
+                      {rzpVerifyState.loading ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="h-3 w-3" />
+                      )}
+                      Verify Live in Razorpay
+                    </button>
+                  )}
+                </div>
                 <div className="grid sm:grid-cols-3 gap-3 text-xs">
                   <div>
                     <span className="text-slate-500 block">Exact Amount Paid</span>
@@ -532,6 +608,47 @@ const BookingsTable = ({ bookings }) => {
                     <div>Order ID: {selectedBooking.razorpayOrderId || '—'}</div>
                   </div>
                 )}
+                {rzpVerifyState.error && (
+                  <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 font-medium">
+                    Razorpay check error: {rzpVerifyState.error}
+                  </div>
+                )}
+                {rzpVerifyState.result && (() => {
+                  const rzpTime = formatIstDateTime(rzpVerifyState.result.createdAt, { includeSeconds: true });
+                  return (
+                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/80 border border-emerald-200 dark:border-emerald-800 p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          Razorpay Live Status: {String(rzpVerifyState.result.status || 'unknown').toUpperCase()}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500">{rzpVerifyState.result.id}</span>
+                      </div>
+                      <div className="grid sm:grid-cols-3 gap-2 text-[11px]">
+                        <div>
+                          <span className="text-slate-500">Captured Net: </span>
+                          <strong className="text-slate-900 dark:text-white">{formatInr(rzpVerifyState.result.netAmount, { decimals: 2 })}</strong>
+                          {rzpVerifyState.result.amountRefunded > 0 && (
+                            <span className="text-rose-600 ml-1">(Refunded {formatInr(rzpVerifyState.result.amountRefunded, { decimals: 2 })})</span>
+                          )}
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Method: </span>
+                          <strong className="text-slate-900 dark:text-white uppercase">
+                            {rzpVerifyState.result.method || '—'}
+                            {rzpVerifyState.result.vpa ? ` (${rzpVerifyState.result.vpa})` : ''}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Paid At: </span>
+                          <strong className="text-slate-900 dark:text-white">
+                            {rzpTime ? `${rzpTime.date}, ${rzpTime.time}` : '—'}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Service & Partner Card */}

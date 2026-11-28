@@ -101,7 +101,11 @@ async function fetchCognitoUsersMap() {
 
 function parseTimestampMs(raw) {
   if (!raw) return 0;
-  const s = String(raw).trim();
+  let s = String(raw).trim();
+  // Naive ISO timestamps from Flutter app are recorded in IST (+05:30)
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    s = `${s}+05:30`;
+  }
   const parsed = new Date(s).getTime();
   return Number.isNaN(parsed) ? 0 : parsed;
 }
@@ -1596,6 +1600,209 @@ router.delete('/verification-codes/:code', async (req, res) => {
   } catch (err) {
     console.error('[VerificationCodes] Delete error:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── RAZORPAY LIVE VERIFICATION & REAL MONEY SUMMARY ─────────────────────────
+
+const RAZORPAY_CACHE_TTL_MS = 30 * 1000;
+
+function getRazorpayCredentials() {
+  let keyId = process.env.RAZORPAY_KEY_ID || '';
+  let keySecret = process.env.RAZORPAY_KEY_SECRET || '';
+
+  if ((!keyId || !keySecret) && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    try {
+      const fs = require('fs');
+      const path = require('path');
+      const dotenv = require('dotenv');
+      const envPath = path.resolve(__dirname, '../.env');
+      if (fs.existsSync(envPath)) {
+        const parsed = dotenv.parse(fs.readFileSync(envPath));
+        keyId = keyId || parsed.RAZORPAY_KEY_ID || '';
+        keySecret = keySecret || parsed.RAZORPAY_KEY_SECRET || '';
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+  return { keyId: keyId.trim(), keySecret: keySecret.trim() };
+}
+
+async function fetchRazorpayJson(pathWithQuery, { keyId, keySecret }) {
+  const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(`https://api.razorpay.com/v1${pathWithQuery}`, {
+      headers: { Authorization: `Basic ${auth}` },
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch (_) {}
+    if (!resp.ok) {
+      throw new Error(json?.error?.description || `Razorpay HTTP ${resp.status}`);
+    }
+    return json;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAllRecentRazorpayPayments({ bypassCache = false, maxPages = 5 } = {}) {
+  if (!bypassCache) {
+    const cached = scanCache.get('__razorpay_payments__');
+    if (cached && Date.now() - cached.ts < RAZORPAY_CACHE_TTL_MS) {
+      return cached.items;
+    }
+  }
+
+  const creds = getRazorpayCredentials();
+  if (!creds.keyId || !creds.keySecret) {
+    return { connected: false, mode: 'UNCONFIGURED', payments: [] };
+  }
+
+  const allItems = [];
+  for (let page = 0; page < maxPages; page++) {
+    const skip = page * 100;
+    const data = await fetchRazorpayJson(`/payments?count=100&skip=${skip}`, creds);
+    const items = data.items || [];
+    allItems.push(...items);
+    if (items.length < 100) break;
+  }
+
+  const mode = creds.keyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+  const result = { connected: true, mode, payments: allItems };
+  scanCache.set('__razorpay_payments__', { ts: Date.now(), items: result });
+  return result;
+}
+
+// GET /api/v1/data/razorpay/summary - Live Razorpay real-money totals & payment verification map
+router.get('/razorpay/summary', async (req, res) => {
+  try {
+    const bypassCache = req.query.refresh === 'true';
+    const rzp = await fetchAllRecentRazorpayPayments({ bypassCache });
+
+    if (!rzp.connected) {
+      return res.json({
+        success: true,
+        connected: false,
+        mode: 'UNCONFIGURED',
+        realCapturedAmount: 0,
+        capturedCount: 0,
+        refundedAmount: 0,
+        refundedCount: 0,
+        failedCount: 0,
+        authorizedCount: 0,
+        payments: [],
+        verifiedByPaymentId: {},
+      });
+    }
+
+    let realCapturedAmount = 0;
+    let capturedCount = 0;
+    let refundedAmount = 0;
+    let refundedCount = 0;
+    let failedCount = 0;
+    let authorizedCount = 0;
+    const verifiedByPaymentId = {};
+
+    const normalizedPayments = rzp.payments.map((p) => {
+      const amountInr = Number(p.amount || 0) / 100;
+      const refundedInr = Number(p.amount_refunded || 0) / 100;
+      const status = (p.status || '').toLowerCase();
+      const isCaptured = status === 'captured';
+      const isRefunded = status === 'refunded' || refundedInr > 0;
+
+      if (isCaptured) {
+        realCapturedAmount += Math.max(0, amountInr - refundedInr);
+        capturedCount += 1;
+      }
+      if (isRefunded) {
+        refundedAmount += refundedInr || amountInr;
+        refundedCount += 1;
+      }
+      if (status === 'failed') failedCount += 1;
+      if (status === 'authorized') authorizedCount += 1;
+
+      const createdAtIso = p.created_at ? new Date(p.created_at * 1000).toISOString() : null;
+      const entry = {
+        id: p.id,
+        orderId: p.order_id || '',
+        amount: amountInr,
+        amountRefunded: refundedInr,
+        netAmount: isCaptured ? Math.max(0, amountInr - refundedInr) : 0,
+        currency: p.currency || 'INR',
+        status: p.status,
+        captured: Boolean(p.captured),
+        method: p.method || '',
+        vpa: p.vpa || '',
+        bank: p.bank || '',
+        wallet: p.wallet || '',
+        email: p.email || '',
+        contact: p.contact || '',
+        fee: Number(p.fee || 0) / 100,
+        tax: Number(p.tax || 0) / 100,
+        createdAt: createdAtIso,
+      };
+      verifiedByPaymentId[p.id] = entry;
+      return entry;
+    });
+
+    res.json({
+      success: true,
+      connected: true,
+      mode: rzp.mode,
+      realCapturedAmount: Math.round(realCapturedAmount * 100) / 100,
+      capturedCount,
+      refundedAmount: Math.round(refundedAmount * 100) / 100,
+      refundedCount,
+      failedCount,
+      authorizedCount,
+      totalFetched: normalizedPayments.length,
+      payments: normalizedPayments.slice(0, 150),
+      verifiedByPaymentId,
+    });
+  } catch (err) {
+    console.error('[Razorpay Summary] Error:', err.message);
+    res.status(500).json({ success: false, connected: false, error: err.message });
+  }
+});
+
+// GET /api/v1/data/razorpay/verify/:paymentId - Live-verify a single Razorpay payment ID
+router.get('/razorpay/verify/:paymentId', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    const creds = getRazorpayCredentials();
+    if (!creds.keyId || !creds.keySecret) {
+      return res.status(400).json({ success: false, connected: false, error: 'Razorpay API keys are not configured' });
+    }
+    const p = await fetchRazorpayJson(`/payments/${encodeURIComponent(paymentId)}`, creds);
+    const amountInr = Number(p.amount || 0) / 100;
+    const refundedInr = Number(p.amount_refunded || 0) / 100;
+    res.json({
+      success: true,
+      connected: true,
+      mode: creds.keyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST',
+      data: {
+        id: p.id,
+        orderId: p.order_id || '',
+        amount: amountInr,
+        amountRefunded: refundedInr,
+        netAmount: p.status === 'captured' ? Math.max(0, amountInr - refundedInr) : 0,
+        status: p.status,
+        captured: Boolean(p.captured),
+        method: p.method || '',
+        vpa: p.vpa || '',
+        contact: p.contact || '',
+        email: p.email || '',
+        createdAt: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
+      },
+    });
+  } catch (err) {
+    console.error('[Razorpay Verify] Error:', err.message);
+    res.status(502).json({ success: false, error: err.message });
   }
 });
 

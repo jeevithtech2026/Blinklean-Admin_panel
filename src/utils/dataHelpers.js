@@ -60,14 +60,81 @@ export async function fetchCachedEndpoint(url, { forceRefresh = false } = {}) {
 }
 
 /**
- * Parse ISO timestamps consistently (handles Flutter local IST timestamps without Z
- * and UTC ISO timestamps ending with Z).
+ * Parse ISO timestamps consistently:
+ * - Naive ISO strings without Z or offset (e.g. Flutter DateTime.now().toIso8601String())
+ *   are in IST (+05:30), so append +05:30 before parsing.
+ * - Strings with Z or explicit offset are parsed directly.
  */
 export function parseBookingTimestamp(raw) {
   if (!raw) return 0;
-  const s = String(raw).trim();
+  if (typeof raw === 'number') return raw > 1e12 ? raw : raw * 1000;
+  let s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    s = `${s}+05:30`;
+  }
   const ts = new Date(s).getTime();
   return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function formatIstDateTime(raw, { includeSeconds = true } = {}) {
+  const ts = parseBookingTimestamp(raw);
+  if (!ts) return null;
+  const d = new Date(ts);
+  const date = d.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  const time = d.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
+    hour12: true,
+  });
+  return { date, time: `${time.toUpperCase()} IST`, ts };
+}
+
+export function formatRelativeTime(raw) {
+  const ts = parseBookingTimestamp(raw);
+  if (!ts) return '';
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 0) return 'Scheduled';
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return '';
+}
+
+export function formatBookingSchedule(booking) {
+  const rawDate = booking?.date || booking?.serviceDate;
+  let dateLabel = '—';
+  if (rawDate && String(rawDate).toLowerCase() === 'today') {
+    const createdFmt = formatIstDateTime(booking?.createdAt || booking?.updatedAt, { includeSeconds: false });
+    dateLabel = createdFmt ? createdFmt.date : 'Today';
+  } else if (rawDate) {
+    const parsed = formatIstDateTime(rawDate, { includeSeconds: false });
+    dateLabel = parsed ? parsed.date : String(rawDate);
+  } else if (booking?.createdAt) {
+    const createdFmt = formatIstDateTime(booking.createdAt, { includeSeconds: false });
+    if (createdFmt) dateLabel = createdFmt.date;
+  }
+
+  const rawTime = booking?.time || booking?.slot || booking?.startTime || '';
+  let timeLabel = rawTime || '—';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(rawTime))) {
+    const parsedTime = formatIstDateTime(rawTime, { includeSeconds: false });
+    if (parsedTime) {
+      timeLabel = parsedTime.time;
+      if (!rawDate) dateLabel = parsedTime.date;
+    }
+  }
+  return { date: dateLabel, time: timeLabel };
 }
 
 /**

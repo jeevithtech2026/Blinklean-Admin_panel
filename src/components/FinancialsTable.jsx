@@ -1,10 +1,13 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search, CheckCircle, Clock, XCircle, CreditCard, Receipt, Tag } from 'lucide-react';
+import {
+  ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search,
+  CheckCircle, Clock, XCircle, CreditCard, Receipt, Tag, ShieldCheck, CalendarClock
+} from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import ExportButton from './ExportButton';
-import { formatInr } from '../utils/dataHelpers';
+import { formatInr, formatIstDateTime } from '../utils/dataHelpers';
 
-const FinancialsTable = ({ bookings }) => {
+const FinancialsTable = ({ bookings, verifiedByPaymentId = {} }) => {
   const { density } = useTheme();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -19,11 +22,36 @@ const FinancialsTable = ({ bookings }) => {
 
   const getStatusBadge = (booking) => {
     const s = (booking.status || '').toLowerCase();
+    const pid = booking.paymentId || booking.razorpayPaymentId;
+    const rzpInfo = pid ? verifiedByPaymentId[pid] : null;
+
+    if (rzpInfo) {
+      if (rzpInfo.status === 'captured' && rzpInfo.amountRefunded === 0) {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800">
+            <ShieldCheck className="h-3 w-3" /> Razorpay Verified (₹{rzpInfo.netAmount})
+          </span>
+        );
+      }
+      if (rzpInfo.status === 'refunded' || rzpInfo.amountRefunded > 0) {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800">
+            <XCircle className="h-3 w-3" /> Refunded in Razorpay
+          </span>
+        );
+      }
+      return (
+        <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-rose-50 text-rose-700 border-rose-200 capitalize">
+          <XCircle className="h-3 w-3" /> {rzpInfo.status}
+        </span>
+      );
+    }
+
     if (booking.isPaid) {
       return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-100 dark:border-emerald-900/40"><CheckCircle className="h-3 w-3" />Paid</span>;
     }
     if (['cancelled', 'canceled', 'failed', 'unfulfilled'].includes(s)) {
-      return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border-rose-100 dark:border-rose-900/40"><XCircle className="h-3 w-3" />Cancelled / Refunded</span>;
+      return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border-rose-100 dark:border-rose-900/40"><XCircle className="h-3 w-3" />Cancelled</span>;
     }
     if (Number(booking.amount || 0) === 0) {
       return <span className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"><CheckCircle className="h-3 w-3" />Free Pickup</span>;
@@ -81,22 +109,27 @@ const FinancialsTable = ({ bookings }) => {
   };
 
   const exportData = async () => {
-    return filteredBookings.map(b => ({
-      Booking_ID: b.bookingId,
-      Customer_Name: b.customerName,
-      Service: b.serviceName,
-      Exact_Amount_Paid: b.amount || 0,
-      Coupon_Code: b.couponCode || 'None',
-      Payment_Method: b.paymentMethod || 'Unknown',
-      Razorpay_Payment_ID: b.paymentId || b.razorpayPaymentId || 'N/A',
-      Payment_Status: b.isPaid ? 'Paid' : b.status,
-      Date: b.date || b.createdAt || ''
-    }));
+    return filteredBookings.map(b => {
+      const pid = b.paymentId || b.razorpayPaymentId || '';
+      const rzp = pid ? verifiedByPaymentId[pid] : null;
+      return {
+        Booking_ID: b.bookingId,
+        Customer_Name: b.customerName,
+        Service: b.serviceName,
+        Exact_Amount_Paid: b.amount || 0,
+        Razorpay_Verified_Status: rzp ? rzp.status : (b.isPaid ? 'Paid' : b.status),
+        Razorpay_Net_INR: rzp ? rzp.netAmount : '',
+        Coupon_Code: b.couponCode || 'None',
+        Payment_Method: b.paymentMethod || 'Unknown',
+        Razorpay_Payment_ID: pid || 'N/A',
+        Booked_Time_IST: b.createdAt || ''
+      };
+    });
   };
 
   const isCompact = density === 'compact';
-  const thPadding = isCompact ? 'px-4 py-2.5 text-[10px]' : 'px-6 py-4 text-xs';
-  const tdPadding = isCompact ? 'px-4 py-2' : 'px-6 py-4';
+  const thPadding = isCompact ? 'px-4 py-2.5 text-[10px]' : 'px-5 py-3.5 text-xs';
+  const tdPadding = isCompact ? 'px-4 py-2' : 'px-5 py-3.5';
   const bodyTextSize = isCompact ? 'text-xs' : 'text-sm';
   const avatarSize = isCompact ? 'h-7 w-7 text-xs rounded-lg' : 'h-9 w-9 text-sm rounded-xl';
 
@@ -127,57 +160,73 @@ const FinancialsTable = ({ bookings }) => {
                 <th className={thPadding} onClick={() => handleSort('amount')}>
                   <div className="flex items-center gap-1.5 cursor-pointer">Exact Amount Paid {renderSortIndicator('amount')}</div>
                 </th>
-                <th className={thPadding}>Payment Method</th>
-                <th className={thPadding}>Razorpay / Txn ID</th>
+                <th className={thPadding}>Method & Razorpay ID</th>
+                <th className={thPadding}>Booked Time (IST)</th>
                 <th className={thPadding} onClick={() => handleSort('status')}>
-                  <div className="flex items-center gap-1.5 cursor-pointer">Payment Status {renderSortIndicator('status')}</div>
+                  <div className="flex items-center gap-1.5 cursor-pointer">Razorpay Verification {renderSortIndicator('status')}</div>
                 </th>
               </tr>
             </thead>
             <tbody className={`divide-y divide-slate-100 dark:divide-slate-800 ${bodyTextSize}`}>
               {paginatedBookings.length > 0 ? (
-                paginatedBookings.map((booking) => (
-                  <tr key={booking.bookingId} className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors">
-                    <td className={tdPadding}>
-                      <div className="flex items-center gap-3">
-                        <div className={`flex items-center justify-center bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/40 font-bold text-emerald-700 dark:text-emerald-400 ${avatarSize}`}>
-                          {(booking.customerName || '?').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()}
-                        </div>
-                        <div>
-                          <div className="font-bold text-slate-900 dark:text-white leading-tight">{booking.customerName || '—'}</div>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <span className="text-[10px] font-mono font-semibold text-slate-500">{booking.bookingId}</span>
-                            <span className="text-[10px] text-slate-300">•</span>
-                            <span className="text-[10px] text-slate-500">{booking.serviceName || 'Unknown Service'}</span>
+                paginatedBookings.map((booking) => {
+                  const pid = booking.paymentId || booking.razorpayPaymentId;
+                  const bookedDt = formatIstDateTime(booking.createdAt || booking.updatedAt);
+
+                  return (
+                    <tr key={booking.bookingId} className="hover:bg-slate-50/50 dark:hover:bg-slate-850/30 transition-colors">
+                      <td className={tdPadding}>
+                        <div className="flex items-center gap-3">
+                          <div className={`flex items-center justify-center bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/40 font-bold text-emerald-700 dark:text-emerald-400 ${avatarSize}`}>
+                            {(booking.customerName || '?').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="font-bold text-slate-900 dark:text-white leading-tight">{booking.customerName || '—'}</div>
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              <span className="text-[10px] font-mono font-semibold text-slate-500">{booking.bookingId}</span>
+                              <span className="text-[10px] text-slate-300">•</span>
+                              <span className="text-[10px] text-slate-500">{booking.serviceName || 'Unknown Service'}</span>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className={tdPadding}>
-                      <div className="font-extrabold text-slate-900 dark:text-white">
-                        {formatInr(booking.amount, { decimals: 2 })}
-                      </div>
-                      {booking.couponCode && (
-                        <span className="inline-flex items-center gap-0.5 mt-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[9px] font-bold border border-violet-200/60 dark:border-violet-800">
-                          <Tag className="h-2.5 w-2.5" /> Coupon: {booking.couponCode}
-                        </span>
-                      )}
-                    </td>
-                    <td className={tdPadding}>
-                      <div className="flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300">
-                        <CreditCard className="h-3.5 w-3.5 text-slate-400" />
-                        <span className="capitalize">{booking.paymentMethod || 'Unknown'}</span>
-                      </div>
-                    </td>
-                    <td className={tdPadding}>
-                      <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                        <Receipt className="h-3.5 w-3.5 text-slate-400" />
-                        {booking.paymentId || booking.razorpayPaymentId || <span className="text-slate-400 italic">N/A</span>}
-                      </div>
-                    </td>
-                    <td className={tdPadding}>{getStatusBadge(booking)}</td>
-                  </tr>
-                ))
+                      </td>
+                      <td className={tdPadding}>
+                        <div className="font-extrabold text-slate-900 dark:text-white">
+                          {formatInr(booking.amount, { decimals: 2 })}
+                        </div>
+                        {booking.couponCode && (
+                          <span className="inline-flex items-center gap-0.5 mt-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[9px] font-bold border border-violet-200/60 dark:border-violet-800">
+                            <Tag className="h-2.5 w-2.5" /> Coupon: {booking.couponCode}
+                          </span>
+                        )}
+                      </td>
+                      <td className={tdPadding}>
+                        <div className="flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 text-xs">
+                          <CreditCard className="h-3.5 w-3.5 text-slate-400" />
+                          <span className="capitalize">{booking.paymentMethod || 'Unknown'}</span>
+                        </div>
+                        <div className="flex items-center gap-1 font-mono text-[10px] text-slate-400 mt-0.5">
+                          <Receipt className="h-3 w-3" />
+                          {pid || <span className="italic">No Txn ID</span>}
+                        </div>
+                      </td>
+                      <td className={tdPadding}>
+                        {bookedDt ? (
+                          <div className="text-xs">
+                            <div className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
+                              <CalendarClock className="h-3.5 w-3.5 text-violet-400" />
+                              {bookedDt.date}
+                            </div>
+                            <div className="text-[10px] font-mono text-violet-600 dark:text-violet-400 font-bold ml-4.5">
+                              {bookedDt.time}
+                            </div>
+                          </div>
+                        ) : '—'}
+                      </td>
+                      <td className={tdPadding}>{getStatusBadge(booking)}</td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
                   <td colSpan="5" className="px-6 py-12 text-center text-slate-400 dark:text-slate-500">
