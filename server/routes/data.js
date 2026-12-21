@@ -11,6 +11,13 @@ const {
 } = require('../config/cognito');
 const { ListUsersCommand, AdminDeleteUserCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const { encrypt, decrypt } = require('../utils/encryption');
+const {
+  getAdminNotificationRecipients,
+  getSenderEmail,
+  isAutoEmailEnabled,
+  sendBookingAdminEmail,
+  dispatchPendingNewBookingEmails,
+} = require('../utils/emailService');
 
 // ─── SHARED CACHE & PARALLEL SCAN HELPER ─────────────────────────────────────
 const SCAN_CACHE_TTL_MS = 20 * 1000;
@@ -139,8 +146,37 @@ function parseTimestampMs(raw) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function normalizeBookingStatus(raw) {
+  const s = String(raw || 'pending').trim();
+  const key = s.toLowerCase().replace(/[\s_-]+/g, '');
+  if (!key) return 'pending';
+  if (key === 'pending' || key === 'new' || key === 'unassigned') return 'pending';
+  if (key === 'accepted') return 'accepted';
+  if (key === 'scheduled') return 'scheduled';
+  if (key === 'enroute' || key === 'ontheway') return 'enRoute';
+  if (key === 'reached') return 'reached';
+  if (key === 'arrived') return 'arrived';
+  if (key === 'assessmentcompleted') return 'assessmentCompleted';
+  if (key === 'inprogress' || key === 'started' || key === 'weighing') return 'inProgress';
+  if (key === 'completed' || key === 'done') return 'completed';
+  if (key === 'rejected' || key === 'declined') return 'rejected';
+  if (key === 'cancelled' || key === 'canceled') return 'cancelled';
+  if (key === 'confirmed') return 'confirmed';
+  if (key === 'assigned') return 'assigned';
+  if (key === 'open') return 'open';
+  return s;
+}
+
+function normalizePartnerId(raw) {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!s || s.toUpperCase() === 'UNASSIGNED' || s.toLowerCase() === 'null') {
+    return 'UNASSIGNED';
+  }
+  return s;
+}
+
 function resolveBookingAmount(b) {
-  const candidates = [b.paidAmount, b.amountPaid, b.finalAmount, b.amount, b.price, b.totalAmount];
+  const candidates = [b.paidAmount, b.amountPaid, b.finalAmount, b.amount, b.predictedPrice, b.predicted_price, b.price, b.totalAmount];
   for (const val of candidates) {
     if (val !== undefined && val !== null && val !== '' && !Number.isNaN(Number(val))) {
       return Number(val);
@@ -1081,37 +1117,57 @@ router.get('/bookings', async (req, res) => {
       .map((b, idx) => {
         const id = b.bookingId || b.id || `BK-${String(idx + 1).padStart(4, '0')}`;
         const userRecord = (b.userId && b.userId !== 'guest') ? userLookup.get(b.userId) : null;
-        const partnerId = (b.partnerId && b.partnerId !== 'UNASSIGNED' && b.partnerId !== 'Unassigned') ? b.partnerId : '';
+        const normalizedPartnerId = normalizePartnerId(b.partnerId);
+        const partnerId = normalizedPartnerId !== 'UNASSIGNED' ? normalizedPartnerId : '';
         const partnerRecord = partnerId ? partnerLookup.get(partnerId) : null;
 
         const resolvedAmount = resolveBookingAmount(b);
-        const statusLower = (b.status || 'pending').toLowerCase().trim();
+        const canonicalStatus = normalizeBookingStatus(b.status);
+        const statusLower = canonicalStatus.toLowerCase();
         const paymentId = b.paymentId || b.razorpayPaymentId || '';
-        const isPaid = Boolean(paymentId || (resolvedAmount > 0 && !['cancelled', 'canceled', 'failed', 'unfulfilled', 'pending'].includes(statusLower)));
+        const isPaid = Boolean(
+          b.isPaid === true ||
+          String(b.paymentStatus || '').toLowerCase() === 'paid' ||
+          paymentId ||
+          (resolvedAmount > 0 && !['cancelled', 'rejected', 'failed', 'unfulfilled', 'pending'].includes(statusLower))
+        );
 
-        const resolvedPartnerName = (b.assignedPartnerName || b.partnerName || partnerRecord?.name || '').trim();
-        const resolvedPartnerPhone = (b.assignedPartnerPhone || b.partnerPhone || partnerRecord?.phone || '').trim();
+        const resolvedPartnerName = partnerId
+          ? (b.assignedPartnerName || b.partnerName || partnerRecord?.name || '').trim()
+          : '';
+        const resolvedPartnerPhone = partnerId
+          ? (b.assignedPartnerPhone || b.partnerPhone || partnerRecord?.phone || '').trim()
+          : '';
 
         const resolvedCustomerName = (b.customerName || b.customer || b.userName || b.name || userRecord?.name || userRecord?.fullName || 'Registered Customer').trim();
         const resolvedCustomerPhone = (b.customerPhone || b.phone || b.phoneNumber || b.mobile || b.userPhone || userRecord?.phone || userRecord?.phoneNumber || '—').toString().trim();
         const resolvedAddress = (b.formatted_address || b.address || b.pickup_address || b.fullAddress || userRecord?.address || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '') || '—').toString().trim();
 
         const resolvedCreatedAt = b.createdAt || b.updatedAt || b.jobCompletedAt || b.jobStartedAt || '';
+        const isRecycle = Boolean(
+          b.isRecycle === true ||
+          b.is_recycle === true ||
+          String(b.serviceId || '').toLowerCase() === 'scrap' ||
+          /scrap|recycl/i.test(`${b.serviceId || ''} ${b.serviceName || ''} ${b.serviceCategory || ''}`)
+        );
+        const rawArrivalCount = b.arrivalUpdateCount ?? b.arrival_update_count ?? (b.scheduledArrivalTime || b.scheduledArrivalAt ? 1 : 0);
 
         return {
           ...b,
           bookingId: id,
+          isRecycle,
           customerName: resolvedCustomerName,
           customerPhone: resolvedCustomerPhone,
           customerEmail: b.customerEmail || b.email || userRecord?.email || '',
+          customerCity: b.customerCity || b.customer_city || b.city || b.serviceArea || userRecord?.city || '',
           address: resolvedAddress,
           formatted_address: resolvedAddress,
-          serviceArea: b.serviceArea || userRecord?.city || '',
+          serviceArea: b.serviceArea || b.customerCity || userRecord?.city || '',
           pincode: b.pincode || userRecord?.pincode || '',
           servicePin: b.servicePin || b.otp || userRecord?.servicePin || '',
           serviceName: b.serviceName || b.serviceCategory || b.service || b.title || 'General Cleaning',
           subService: b.subService || b.subCategory || b.description || '',
-          partnerId: b.partnerId || 'UNASSIGNED',
+          partnerId: normalizedPartnerId,
           partnerName: resolvedPartnerName,
           partnerPhone: resolvedPartnerPhone,
           assignedPartnerName: resolvedPartnerName,
@@ -1121,16 +1177,26 @@ router.get('/bookings', async (req, res) => {
           paidAmount: resolvedAmount,
           isPaid,
           paymentId,
+          paymentStatus: b.paymentStatus || (isPaid ? 'paid' : 'pending'),
           razorpayOrderId: b.razorpayOrderId || '',
           couponCode: b.couponCode || '',
           payout: Number(b.payout ?? resolvedAmount) || 0,
           predictedPrice: Number(b.predictedPrice ?? b.predicted_price ?? 0) || 0,
-          status: statusLower,
+          status: canonicalStatus,
           rawStatus: b.status || 'pending',
-          date: b.date || b.bookingDate || (resolvedCreatedAt ? resolvedCreatedAt.split('T')[0] : 'Today'),
-          time: b.time || b.slot || b.startTime || '10:00 AM',
+          scheduledArrivalTime: b.scheduledArrivalTime || b.scheduled_arrival_time || '',
+          scheduledArrivalAt: b.scheduledArrivalAt || b.scheduled_arrival_at || '',
+          arrivalUpdatedAt: b.arrivalUpdatedAt || b.arrival_updated_at || '',
+          arrivalUpdateCount: Number(rawArrivalCount) || 0,
+          rejectionReason: b.rejectionReason || b.rejection_reason || '',
+          statusReason: b.statusReason || b.status_reason || '',
+          cancellationReason: b.cancellationReason || b.cancellation_reason || '',
+          date: b.date || b.preferredDate || b.preferred_date || b.bookingDate || (resolvedCreatedAt ? resolvedCreatedAt.split('T')[0] : 'Today'),
+          time: b.time || b.preferredTimeSlot || b.preferred_time_slot || b.slot || b.startTime || '10:00 AM',
           paymentMethod: b.paymentMethod || b.paymentMode || (paymentId ? 'Razorpay / Online' : 'Cash / Free Pickup'),
-          createdAt: resolvedCreatedAt
+          createdAt: resolvedCreatedAt,
+          updatedAt: b.updatedAt || b.updated_at || resolvedCreatedAt,
+          updatedBy: b.updatedBy || b.updated_by || '',
         };
       });
 
@@ -1141,10 +1207,90 @@ router.get('/bookings', async (req, res) => {
       return tB - tA;
     });
 
-    res.json({ success: true, count: normalizedBookings.length, data: normalizedBookings });
+    // Automatically email recent newly created bookings to admin emails (non-blocking, deduplicated in DynamoDB)
+    dispatchPendingNewBookingEmails(normalizedBookings).catch((emailErr) => {
+      console.warn('[AdminEmail/AutoDispatch] Warning:', emailErr.message);
+    });
+
+    res.json({
+      success: true,
+      count: normalizedBookings.length,
+      data: normalizedBookings,
+      adminEmailConfig: {
+        enabled: isAutoEmailEnabled(),
+        recipients: getAdminNotificationRecipients(),
+      },
+    });
   } catch (err) {
     console.error('[Bookings] Scan error:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// GET /api/v1/data/bookings/admin-email-config - View configured admin notification recipients
+router.get('/bookings/admin-email-config', (req, res) => {
+  res.json({
+    success: true,
+    enabled: isAutoEmailEnabled(),
+    sender: getSenderEmail(),
+    recipients: getAdminNotificationRecipients(),
+  });
+});
+
+// POST /api/v1/data/bookings/notify-admins - Immediate webhook for new bookings (from Booking Lambda / Stream)
+router.post('/bookings/notify-admins', async (req, res) => {
+  try {
+    let booking = req.body?.booking || req.body;
+    const bookingId = booking?.bookingId || booking?.id || req.body?.bookingId;
+    if (!bookingId) {
+      return res.status(400).json({ success: false, error: 'bookingId or booking payload is required' });
+    }
+
+    if (!booking?.customerName && !booking?.serviceName) {
+      const getRes = await dynamoDB.send(new GetCommand({
+        TableName: 'bookings',
+        Key: { bookingId },
+      }));
+      if (!getRes.Item) {
+        return res.status(404).json({ success: false, error: `Booking ${bookingId} not found` });
+      }
+      booking = getRes.Item;
+    }
+
+    const result = await sendBookingAdminEmail(booking, { force: Boolean(req.body?.force) });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('[AdminEmail/Webhook] Error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/v1/data/bookings/:bookingId/send-admin-email - Manually send/resend booking email to admin emails
+router.post('/bookings/:bookingId/send-admin-email', async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const getRes = await dynamoDB.send(new GetCommand({
+      TableName: 'bookings',
+      Key: { bookingId },
+    }));
+    const booking = getRes.Item;
+    if (!booking) {
+      return res.status(404).json({ success: false, error: `Booking ${bookingId} not found` });
+    }
+
+    const result = await sendBookingAdminEmail(booking, { force: true });
+    invalidateCache('bookings');
+    res.json({
+      success: true,
+      message: `Booking ${bookingId} emailed to ${result.recipients.join(', ')}`,
+      ...result,
+    });
+  } catch (err) {
+    console.error('[AdminEmail/Manual] Error:', err.message);
+    res.status(502).json({
+      success: false,
+      error: `Failed to send admin email via AWS SES: ${err.message}`,
+    });
   }
 });
 
@@ -1163,31 +1309,225 @@ router.get('/bookings/:bookingId', async (req, res) => {
   }
 });
 
-// PUT /api/v1/data/bookings/:bookingId/status - Update booking status (Automated webhook for Partner App)
-router.put('/bookings/:bookingId/status', async (req, res) => {
+// PATCH / PUT /api/v1/data/bookings/:bookingId/status - Update booking status, partner assignment, arrival schedule, or reasons
+async function handleUpdateBookingStatus(req, res) {
   try {
     const { bookingId } = req.params;
-    const { status } = req.body;
+    const body = req.body || {};
+    const nowIso = body.updatedAt || new Date().toISOString();
+    const updatedBy = body.updatedBy || 'admin';
 
-    if (!status) {
-      return res.status(400).json({ success: false, error: 'Status is required' });
-    }
-
-    await dynamoDB.send(new UpdateCommand({
+    const existingRes = await dynamoDB.send(new GetCommand({
       TableName: 'bookings',
       Key: { bookingId },
-      UpdateExpression: 'SET #st = :status, updatedAt = :updatedAt',
-      ExpressionAttributeNames: { '#st': 'status' }, // 'status' is a reserved keyword in DynamoDB
-      ExpressionAttributeValues: {
-        ':status': status,
-        ':updatedAt': new Date().toISOString()
-      }
     }));
+    const existing = existingRes.Item;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: `Booking ${bookingId} not found` });
+    }
 
-    res.json({ success: true, message: `Booking ${bookingId} status updated to ${status}` });
+    // Optimistic concurrency conflict check (HTTP 409) unless admin explicitly overrides
+    if (!body.forceOverride) {
+      const existingUpdatedAt = existing.updatedAt || existing.updated_at || '';
+      const existingStatus = normalizeBookingStatus(existing.status);
+      if (body.expectedUpdatedAt && existingUpdatedAt && body.expectedUpdatedAt !== existingUpdatedAt) {
+        return res.status(409).json({
+          success: false,
+          code: 'CONFLICT',
+          error: 'This booking was modified since you opened it (e.g., claimed or updated by a partner). Refreshed latest data.',
+          data: { ...existing, status: existingStatus, partnerId: normalizePartnerId(existing.partnerId) },
+        });
+      }
+      if (body.expectedStatus && normalizeBookingStatus(body.expectedStatus) !== existingStatus) {
+        return res.status(409).json({
+          success: false,
+          code: 'CONFLICT',
+          error: `Status changed from "${body.expectedStatus}" to "${existingStatus}" before your update. Refreshed latest data.`,
+          data: { ...existing, status: existingStatus, partnerId: normalizePartnerId(existing.partnerId) },
+        });
+      }
+    }
+
+    const nextStatus = body.status ? normalizeBookingStatus(body.status) : null;
+    if (nextStatus === 'rejected') {
+      const reason = String(body.rejectionReason || body.statusReason || '').trim();
+      if (!reason) {
+        return res.status(400).json({
+          success: false,
+          error: 'A rejection reason (rejectionReason / statusReason) is required when rejecting a booking.',
+        });
+      }
+    }
+
+    const sets = ['updatedAt = :updatedAt', 'updatedBy = :updatedBy'];
+    const names = {};
+    const values = {
+      ':updatedAt': nowIso,
+      ':updatedBy': updatedBy,
+    };
+
+    if (nextStatus) {
+      sets.push('#st = :status');
+      names['#st'] = 'status';
+      values[':status'] = nextStatus;
+
+      if (nextStatus === 'accepted' && !existing.acceptedAt) {
+        sets.push('acceptedAt = :acceptedAt');
+        values[':acceptedAt'] = body.acceptedAt || nowIso;
+      }
+      if (nextStatus === 'inProgress' && !existing.jobStartedAt) {
+        sets.push('jobStartedAt = :jobStartedAt');
+        values[':jobStartedAt'] = body.jobStartedAt || nowIso;
+      }
+      if (nextStatus === 'completed') {
+        const completedIso = body.completedAt || nowIso;
+        sets.push('completedAt = :completedAt', 'jobCompletedAt = :completedAt');
+        values[':completedAt'] = completedIso;
+      }
+    }
+
+    // Never persist partnerId as null in DynamoDB — always use "UNASSIGNED"
+    if (Object.prototype.hasOwnProperty.call(body, 'partnerId')) {
+      const safePartnerId = normalizePartnerId(body.partnerId);
+      sets.push('partnerId = :partnerId');
+      values[':partnerId'] = safePartnerId;
+
+      if (safePartnerId === 'UNASSIGNED') {
+        sets.push('partnerName = :emptyStr', 'partnerPhone = :emptyStr', 'assignedPartnerName = :emptyStr', 'assignedPartnerPhone = :emptyStr');
+        values[':emptyStr'] = '';
+      } else {
+        if (body.partnerName !== undefined) {
+          sets.push('partnerName = :partnerName', 'assignedPartnerName = :partnerName');
+          values[':partnerName'] = String(body.partnerName || '').trim();
+        }
+        if (body.partnerPhone !== undefined) {
+          sets.push('partnerPhone = :partnerPhone', 'assignedPartnerPhone = :partnerPhone');
+          values[':partnerPhone'] = String(body.partnerPhone || '').trim();
+        }
+      }
+    } else {
+      if (body.partnerName !== undefined) {
+        sets.push('partnerName = :partnerName', 'assignedPartnerName = :partnerName');
+        values[':partnerName'] = String(body.partnerName || '').trim();
+      }
+      if (body.partnerPhone !== undefined) {
+        sets.push('partnerPhone = :partnerPhone', 'assignedPartnerPhone = :partnerPhone');
+        values[':partnerPhone'] = String(body.partnerPhone || '').trim();
+      }
+    }
+
+    // Arrival scheduling fields
+    if (body.scheduledArrivalTime !== undefined) {
+      sets.push('scheduledArrivalTime = :scheduledArrivalTime');
+      values[':scheduledArrivalTime'] = String(body.scheduledArrivalTime || '').trim();
+    }
+    if (body.scheduledArrivalAt !== undefined) {
+      sets.push('scheduledArrivalAt = :scheduledArrivalAt');
+      values[':scheduledArrivalAt'] = String(body.scheduledArrivalAt || '').trim();
+    }
+    if (body.arrivalUpdatedAt !== undefined) {
+      sets.push('arrivalUpdatedAt = :arrivalUpdatedAt');
+      values[':arrivalUpdatedAt'] = String(body.arrivalUpdatedAt || nowIso);
+    }
+    if (body.arrivalUpdateCount !== undefined && !Number.isNaN(Number(body.arrivalUpdateCount))) {
+      sets.push('arrivalUpdateCount = :arrivalUpdateCount');
+      values[':arrivalUpdateCount'] = Number(body.arrivalUpdateCount);
+    }
+
+    // Reasons
+    if (body.rejectionReason !== undefined) {
+      sets.push('rejectionReason = :rejectionReason');
+      values[':rejectionReason'] = String(body.rejectionReason || '').trim();
+    }
+    if (body.statusReason !== undefined) {
+      sets.push('statusReason = :statusReason');
+      values[':statusReason'] = String(body.statusReason || '').trim();
+    }
+    if (body.cancellationReason !== undefined) {
+      sets.push('cancellationReason = :cancellationReason');
+      values[':cancellationReason'] = String(body.cancellationReason || '').trim();
+    }
+
+    const updateParams = {
+      TableName: 'bookings',
+      Key: { bookingId },
+      UpdateExpression: `SET ${sets.join(', ')}`,
+      ExpressionAttributeValues: values,
+      ReturnValues: 'ALL_NEW',
+    };
+    if (Object.keys(names).length > 0) {
+      updateParams.ExpressionAttributeNames = names;
+    }
+
+    const result = await dynamoDB.send(new UpdateCommand(updateParams));
+    invalidateCache('bookings');
+
+    const updatedItem = result.Attributes || {};
+    res.json({
+      success: true,
+      message: nextStatus
+        ? `Booking ${bookingId} updated to ${nextStatus}`
+        : `Booking ${bookingId} updated successfully`,
+      data: {
+        ...updatedItem,
+        status: normalizeBookingStatus(updatedItem.status),
+        partnerId: normalizePartnerId(updatedItem.partnerId),
+      },
+    });
   } catch (err) {
     console.error('[Bookings] Status Update error:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+router.patch('/bookings/:bookingId/status', handleUpdateBookingStatus);
+router.put('/bookings/:bookingId/status', handleUpdateBookingStatus);
+
+// POST /api/v1/data/notifications/booking-confirmation - Forward resend confirmation to AWS Customer/Booking API
+router.post('/notifications/booking-confirmation', async (req, res) => {
+  const upstreamBase = (process.env.BOOKING_API_BASE_URL || 'https://c6y79zv4ng.execute-api.ap-south-1.amazonaws.com/v1').replace(/\/+$/, '');
+  const targetUrl = `${upstreamBase}/notifications/booking-confirmation`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const upstreamRes = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
+        },
+        body: JSON.stringify(req.body || {}),
+        signal: controller.signal,
+      });
+      const text = await upstreamRes.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch (_) {}
+
+      if (!upstreamRes.ok) {
+        return res.status(upstreamRes.status).json({
+          success: false,
+          upstreamStatus: upstreamRes.status,
+          error: json?.message || json?.error || (upstreamRes.status === 404
+            ? 'Booking confirmation notification Lambda route (/v1/notifications/booking-confirmation) is not deployed yet.'
+            : `Upstream notification API returned HTTP ${upstreamRes.status}`),
+          details: json || text,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        ...(json || { message: 'Confirmation notification dispatched.' }),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    console.warn('[Notifications] Resend confirmation error:', err.message);
+    return res.status(502).json({
+      success: false,
+      error: `Failed to reach notification endpoint (${targetUrl}): ${err.message}`,
+    });
   }
 });
 

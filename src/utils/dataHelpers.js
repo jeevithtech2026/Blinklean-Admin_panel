@@ -111,8 +111,115 @@ export function formatRelativeTime(raw) {
   return '';
 }
 
+/**
+ * Preserve exact camelCase booking status values required by the AWS-only workflow.
+ */
+export function normalizeBookingStatus(raw) {
+  const s = String(raw || 'pending').trim();
+  const key = s.toLowerCase().replace(/[\s_-]+/g, '');
+  if (!key) return 'pending';
+  if (key === 'pending' || key === 'new' || key === 'unassigned') return 'pending';
+  if (key === 'accepted') return 'accepted';
+  if (key === 'scheduled') return 'scheduled';
+  if (key === 'enroute' || key === 'ontheway') return 'enRoute';
+  if (key === 'reached') return 'reached';
+  if (key === 'arrived') return 'arrived';
+  if (key === 'assessmentcompleted') return 'assessmentCompleted';
+  if (key === 'inprogress' || key === 'started' || key === 'weighing') return 'inProgress';
+  if (key === 'completed' || key === 'done') return 'completed';
+  if (key === 'rejected' || key === 'declined') return 'rejected';
+  if (key === 'cancelled' || key === 'canceled') return 'cancelled';
+  if (key === 'confirmed') return 'confirmed';
+  if (key === 'assigned') return 'assigned';
+  if (key === 'open') return 'open';
+  return s;
+}
+
+/**
+ * Never allow partnerId: null/empty for AWS/DynamoDB partnerId-index GSI.
+ */
+export function normalizePartnerId(raw) {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!s || s.toUpperCase() === 'UNASSIGNED' || s.toLowerCase() === 'null') {
+    return 'UNASSIGNED';
+  }
+  return s;
+}
+
+/**
+ * Identify Scrap & Recycling bookings cleanly across both camelCase and legacy fields.
+ */
+export function isScrapBooking(booking) {
+  if (!booking) return false;
+  if (booking.isRecycle === true || booking.is_recycle === true) return true;
+  if (String(booking.serviceId || '').toLowerCase().trim() === 'scrap') return true;
+  return classifyServiceCategory(booking) === 'Scrap & Recycling';
+}
+
+function toStringArray(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          return item.name || item.label || item.title || item.category || item.material || JSON.stringify(item);
+        }
+        return String(item).trim();
+      })
+      .filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return toStringArray(parsed);
+      } catch {
+        // fall through to comma split
+      }
+    }
+    return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function normalizeScrapItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems
+    .filter((it) => it && typeof it === 'object')
+    .map((it) => {
+      const weightKg = Number(it.weightKg ?? it.weight_kg ?? it.weight ?? 0) || 0;
+      const ratePerKg = Number(it.ratePerKg ?? it.rate_per_kg ?? it.rate ?? 0) || 0;
+      const totalAmount = Number(it.totalAmount ?? it.total_amount ?? it.amount ?? (weightKg * ratePerKg)) || 0;
+      return {
+        category: it.category || it.material || it.name || it.type || 'Material',
+        weightKg,
+        ratePerKg,
+        totalAmount,
+      };
+    });
+}
+
 export function formatBookingSchedule(booking) {
-  const rawDate = booking?.date || booking?.serviceDate;
+  const scheduledReadable = booking?.scheduledArrivalTime || booking?.scheduled_arrival_time;
+  const scheduledIso = booking?.scheduledArrivalAt || booking?.scheduled_arrival_at;
+  if (scheduledReadable) {
+    return {
+      date: scheduledReadable,
+      time: scheduledIso ? (formatIstDateTime(scheduledIso, { includeSeconds: false })?.time || 'Confirmed arrival') : 'Confirmed arrival',
+      isConfirmed: true,
+    };
+  }
+  if (scheduledIso) {
+    const parsedIso = formatIstDateTime(scheduledIso, { includeSeconds: false });
+    if (parsedIso) {
+      return { date: parsedIso.date, time: parsedIso.time, isConfirmed: true };
+    }
+  }
+
+  const rawDate = booking?.date || booking?.preferredDate || booking?.preferred_date || booking?.serviceDate;
   let dateLabel = '—';
   if (rawDate && String(rawDate).toLowerCase() === 'today') {
     const createdFmt = formatIstDateTime(booking?.createdAt || booking?.updatedAt, { includeSeconds: false });
@@ -125,7 +232,7 @@ export function formatBookingSchedule(booking) {
     if (createdFmt) dateLabel = createdFmt.date;
   }
 
-  const rawTime = booking?.time || booking?.slot || booking?.startTime || '';
+  const rawTime = booking?.time || booking?.preferredTimeSlot || booking?.preferred_time_slot || booking?.slot || booking?.startTime || '';
   let timeLabel = rawTime || '—';
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(rawTime))) {
     const parsedTime = formatIstDateTime(rawTime, { includeSeconds: false });
@@ -134,7 +241,7 @@ export function formatBookingSchedule(booking) {
       if (!rawDate) dateLabel = parsedTime.date;
     }
   }
-  return { date: dateLabel, time: timeLabel };
+  return { date: dateLabel, time: timeLabel, isConfirmed: false };
 }
 
 /**
@@ -142,7 +249,18 @@ export function formatBookingSchedule(booking) {
  */
 export function resolveExactPaidAmount(b) {
   if (!b) return 0;
-  const candidates = [b.paidAmount, b.amountPaid, b.finalAmount, b.amount, b.price, b.totalAmount];
+  const candidates = [
+    b.paidAmount,
+    b.amountPaid,
+    b.finalAmount,
+    b.amount,
+    b.grossAmount,
+    b.gross_amount,
+    b.predictedPrice,
+    b.predicted_price,
+    b.price,
+    b.totalAmount,
+  ];
   for (const val of candidates) {
     if (val !== undefined && val !== null && val !== '' && !Number.isNaN(Number(val))) {
       return Number(val);
@@ -157,12 +275,16 @@ export function resolveExactPaidAmount(b) {
 export function isBookingPaid(b) {
   if (!b) return false;
   if (b.isPaid === true) return true;
+  if (String(b.paymentStatus || b.payment_status || '').toLowerCase() === 'paid') return true;
   const hasTxn = Boolean(b.paymentId || b.razorpayPaymentId || b.razorpayOrderId);
   const amount = resolveExactPaidAmount(b);
-  const st = (b.status || '').toLowerCase().trim();
-  const isCancelled = ['cancelled', 'canceled', 'failed', 'unfulfilled'].includes(st);
+  const st = normalizeBookingStatus(b.status).toLowerCase();
+  const isCancelledOrRejected = ['cancelled', 'rejected', 'failed', 'unfulfilled'].includes(st);
   if (hasTxn && amount > 0) return true;
-  if (amount > 0 && !isCancelled && st !== 'pending') return true;
+  if (b.isRecycle === true || b.is_recycle === true || String(b.serviceId || '').toLowerCase() === 'scrap') {
+    return false;
+  }
+  if (amount > 0 && !isCancelledOrRejected && !['pending', 'accepted', 'scheduled'].includes(st)) return true;
   return false;
 }
 
@@ -186,31 +308,140 @@ export function isSkeletonBookingRow(b) {
 }
 
 /**
- * Normalize bookings list from API (works with both updated and legacy Lambda responses).
+ * Normalize bookings list from AWS API (supports both camelCase and snake_case fields).
  */
 export function normalizeBookingsList(rawBookings = []) {
   return rawBookings
     .filter((b) => !isSkeletonBookingRow(b))
     .map((b) => {
+      const bookingId = b.bookingId || b.booking_id || b.id || '';
+      const isRecycle = Boolean(
+        b.isRecycle === true ||
+        b.is_recycle === true ||
+        String(b.serviceId || b.service_id || '').toLowerCase() === 'scrap'
+      );
       const amount = resolveExactPaidAmount(b);
-      const address = (b.formatted_address || b.address || b.pickup_address || b.fullAddress || (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '') || '—').toString().trim();
-      const assignedPartnerName = (b.assignedPartnerName || b.partnerName || b.partner || '').toString().trim();
-      const assignedPartnerPhone = (b.assignedPartnerPhone || b.partnerPhone || '').toString().trim();
-      const paymentId = b.paymentId || b.razorpayPaymentId || '';
-      const isPaid = isBookingPaid({ ...b, amount, paymentId });
+      const predictedPrice = Number(b.predictedPrice ?? b.predicted_price ?? 0) || 0;
+      const address = (
+        b.formatted_address ||
+        b.pickup_address ||
+        b.address ||
+        b.fullAddress ||
+        (b.serviceArea ? `${b.serviceArea}${b.pincode ? ' - ' + b.pincode : ''}` : '') ||
+        '—'
+      ).toString().trim();
+      const partnerId = normalizePartnerId(b.partnerId ?? b.partner_id);
+      const rawPartnerName = (b.assignedPartnerName || b.partnerName || b.partner_name || b.partner || '').toString().trim();
+      const assignedPartnerName =
+        partnerId === 'UNASSIGNED' || rawPartnerName === 'UNASSIGNED' || rawPartnerName === 'Unassigned'
+          ? ''
+          : rawPartnerName;
+      const assignedPartnerPhone =
+        partnerId === 'UNASSIGNED'
+          ? ''
+          : (b.assignedPartnerPhone || b.partnerPhone || b.partner_phone || '').toString().trim();
+      const paymentId = b.paymentId || b.razorpayPaymentId || b.payment_id || '';
+      const canonicalStatus = normalizeBookingStatus(b.status);
+      const isPaid = isBookingPaid({ ...b, isRecycle, status: canonicalStatus, amount, paymentId });
+
+      const scheduledArrivalTime = (b.scheduledArrivalTime || b.scheduled_arrival_time || '').toString().trim();
+      const scheduledArrivalAt = (b.scheduledArrivalAt || b.scheduled_arrival_at || '').toString().trim();
+      const arrivalUpdatedAt = (b.arrivalUpdatedAt || b.arrival_updated_at || '').toString().trim();
+      const rawCount = b.arrivalUpdateCount ?? b.arrival_update_count;
+      const arrivalUpdateCount =
+        rawCount !== undefined && rawCount !== null && !Number.isNaN(Number(rawCount))
+          ? Number(rawCount)
+          : (scheduledArrivalTime || scheduledArrivalAt ? 1 : 0);
+
+      const selectedMaterials = toStringArray(b.selected_materials ?? b.selectedMaterials ?? b.materials);
+      const addons = toStringArray(b.addons ?? b.add_ons);
+      const estimatedWeight = b.estimated_weight ?? b.estimatedWeight ?? '';
+      const estimatedWeightLabel = (
+        b.estimatedWeightLabel ||
+        b.estimated_weight_label ||
+        (estimatedWeight !== '' && estimatedWeight !== null ? (String(estimatedWeight).toLowerCase().includes('kg') ? String(estimatedWeight) : `${estimatedWeight} kg`) : '')
+      ).toString().trim();
+
+      const actualWeight = b.actual_weight ?? b.actualWeight ?? b.totalWeightKg ?? b.total_weight_kg ?? null;
+      const totalWeightKg = b.totalWeightKg ?? b.total_weight_kg ?? actualWeight;
+      const grossAmount = b.grossAmount ?? b.gross_amount ?? null;
+      const items = normalizeScrapItems(b.items || b.scrapItems || b.scrap_items || []);
+
+      const notificationChannels = toStringArray(b.notificationChannels ?? b.notification_channels);
+      const customerFcmToken = (b.customerFcmToken || b.customer_fcm_token || b.fcmToken || '').toString().trim();
+      const notificationDeliveryStatus =
+        b.notificationDeliveryStatus ||
+        b.notification_delivery_status ||
+        b.notificationStatus ||
+        b.notification_status ||
+        b.deliveryStatus ||
+        b.delivery_status ||
+        null;
+
+      const latRaw = b.latitude ?? b.lat;
+      const lngRaw = b.longitude ?? b.lng ?? b.lon;
+      const latitude = latRaw !== undefined && latRaw !== null && latRaw !== '' && !Number.isNaN(Number(latRaw)) ? Number(latRaw) : null;
+      const longitude = lngRaw !== undefined && lngRaw !== null && lngRaw !== '' && !Number.isNaN(Number(lngRaw)) ? Number(lngRaw) : null;
 
       return {
         ...b,
+        bookingId,
+        serviceId: b.serviceId || b.service_id || '',
+        serviceName: b.serviceName || b.service_name || b.serviceCategory || b.service || b.title || 'General Cleaning',
+        subService: b.subService || b.sub_service || b.subCategory || '',
+        isRecycle,
         amount,
         paidAmount: amount,
+        predictedPrice,
         isPaid,
         paymentId,
+        paymentStatus: b.paymentStatus || b.payment_status || (isPaid ? 'paid' : 'pending'),
+        paymentMethod: b.paymentMethod || b.payment_method || b.paymentMode || (paymentId ? 'Razorpay / Online' : 'Pay at Service'),
+        couponCode: b.couponCode || b.coupon_code || '',
         address,
-        assignedPartnerName: assignedPartnerName === 'UNASSIGNED' || assignedPartnerName === 'Unassigned' ? '' : assignedPartnerName,
+        customerName: (b.customerName || b.customer_name || b.name || '—').toString().trim(),
+        customerPhone: (b.customerPhone || b.customer_phone || b.phone || b.phoneNumber || '—').toString().trim(),
+        customerEmail: (b.customerEmail || b.customer_email || b.email || '').toString().trim(),
+        customerCity: (b.customerCity || b.customer_city || b.city || b.serviceArea || '').toString().trim(),
+        pincode: (b.pincode || b.pin_code || b.postalCode || '').toString().trim(),
+        latitude,
+        longitude,
+        partnerId,
+        partnerName: assignedPartnerName,
+        partnerPhone: assignedPartnerPhone,
+        assignedPartnerName,
         assignedPartnerPhone,
-        servicePin: b.servicePin || b.otp || '',
-        customerPhone: b.customerPhone || b.phone || b.phoneNumber || '—',
-        status: (b.status || 'pending').toLowerCase().trim(),
+        date: b.date || b.preferredDate || b.preferred_date || b.serviceDate || '',
+        time: b.time || b.preferredTimeSlot || b.preferred_time_slot || b.slot || b.startTime || '',
+        scheduledArrivalTime,
+        scheduledArrivalAt,
+        arrivalUpdatedAt,
+        arrivalUpdateCount,
+        selectedMaterials,
+        addons,
+        estimatedWeight,
+        estimatedWeightLabel,
+        instructions: (b.instructions || b.notes || b.specialInstructions || b.pickup_instructions || '').toString().trim(),
+        servicePin: (b.servicePin || b.service_pin || b.otp || '').toString().trim(),
+        greenClubDonation: b.greenClubDonation ?? b.green_club_donation ?? null,
+        actualWeight,
+        totalWeightKg,
+        grossAmount,
+        items,
+        rejectionReason: (b.rejectionReason || b.rejection_reason || '').toString().trim(),
+        statusReason: (b.statusReason || b.status_reason || '').toString().trim(),
+        cancellationReason: (b.cancellationReason || b.cancellation_reason || '').toString().trim(),
+        notificationChannels,
+        customerFcmToken,
+        notificationDeliveryStatus,
+        createdAt: b.createdAt || b.created_at || b.updatedAt || '',
+        acceptedAt: b.acceptedAt || b.accepted_at || '',
+        startedAt: b.jobStartedAt || b.startedAt || b.started_at || '',
+        completedAt: b.completedAt || b.jobCompletedAt || b.completed_at || '',
+        updatedAt: b.updatedAt || b.updated_at || b.createdAt || '',
+        updatedBy: (b.updatedBy || b.updated_by || '').toString().trim(),
+        status: canonicalStatus,
+        rawStatus: b.rawStatus || b.status || 'pending',
       };
     })
     .sort((a, b) => {
@@ -224,6 +455,9 @@ export function normalizeBookingsList(rawBookings = []) {
  * Uniform service vertical classifier across House, Vehicle, Scrap, Tank, and Sump Cleaning.
  */
 export function classifyServiceCategory(booking) {
+  if (typeof booking !== 'string' && (booking?.isRecycle === true || booking?.is_recycle === true || String(booking?.serviceId || '').toLowerCase() === 'scrap')) {
+    return 'Scrap & Recycling';
+  }
   const combined = typeof booking === 'string'
     ? booking.toLowerCase()
     : `${booking?.serviceId || ''} ${booking?.serviceName || ''} ${booking?.serviceCategory || ''} ${booking?.subService || ''} ${booking?.subCategory || ''}`.toLowerCase();
@@ -242,8 +476,19 @@ export function classifyServiceCategory(booking) {
 }
 
 export function isActiveBookingStatus(status) {
-  const s = (status || '').toLowerCase().replace(/[_-]/g, ' ').trim();
-  return ['confirmed', 'assigned', 'on the way', 'en route', 'enroute', 'arrived', 'in progress', 'inprogress', 'open'].includes(s);
+  const s = normalizeBookingStatus(status);
+  return [
+    'accepted',
+    'scheduled',
+    'enRoute',
+    'reached',
+    'arrived',
+    'assessmentCompleted',
+    'inProgress',
+    'confirmed',
+    'assigned',
+    'open',
+  ].includes(s);
 }
 
 export const CORE_TANK_SUMP_SERVICES = [

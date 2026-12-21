@@ -15,7 +15,7 @@ const PORT = process.env.PORT || 5000;
 // 1. Cross-Origin Resource Sharing (CORS) setup
 app.use(cors({
   origin: '*', // Permit requests from any administrative origin host
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 

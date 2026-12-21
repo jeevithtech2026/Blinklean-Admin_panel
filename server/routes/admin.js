@@ -91,7 +91,7 @@ router.get('/dashboard-summary', async (req, res) => {
       (b.serviceName && b.serviceName.trim() !== '')
     );
 
-    const activeStatuses = new Set(['confirmed', 'assigned', 'on-the-way', 'en route', 'enroute', 'arrived', 'in-progress', 'in progress', 'inprogress', 'open']);
+    const activeStatuses = new Set(['confirmed', 'assigned', 'accepted', 'scheduled', 'on-the-way', 'en route', 'enroute', 'reached', 'arrived', 'assessmentcompleted', 'assessment completed', 'in-progress', 'in progress', 'inprogress', 'open']);
     activeBookings = realBookings.filter(b => activeStatuses.has((b.status || '').toLowerCase().trim())).length;
 
     const completedBookingsList = realBookings.filter(b => (b.status || '').toLowerCase().trim() === 'completed');

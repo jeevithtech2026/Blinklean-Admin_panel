@@ -1,21 +1,69 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useNotification } from '../context/NotificationContext';
 import SystemHealthBanner from '../components/SystemHealthBanner';
 import SettingsPanel from '../components/SettingsPanel';
+import { fetchCachedEndpoint, normalizeBookingsList, formatRelativeTime } from '../utils/dataHelpers';
 import { 
   LayoutDashboard, Users, UserCheck, Calendar,
   Wallet, ShieldCheck, LogOut, Menu, X, Bell, User, Search, ChevronRight,
-  Briefcase, IndianRupee
+  Briefcase, IndianRupee, AlertTriangle, XCircle, Clock, CheckCheck
 } from 'lucide-react';
 
 const DashboardLayout = () => {
   const { logout, adminUser } = useAuth();
+  const {
+    bookingAlerts,
+    unreadAlertCount,
+    readAlertKeys,
+    ingestBookingSnapshot,
+    markAlertRead,
+    markAllAlertsRead,
+  } = useNotification();
   const location = useLocation();
   const navigate = useNavigate();
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const [isBellOpen, setIsBellOpen] = useState(false);
+  const bellRef = useRef(null);
+
+  // Close notification popover on outside click
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (bellRef.current && !bellRef.current.contains(e.target)) {
+        setIsBellOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Keep notification bell synced with AWS bookings even when viewing other admin pages
+  useEffect(() => {
+    if (location.pathname.startsWith('/dashboard/bookings')) return undefined;
+    let active = true;
+    const pollAlerts = async (forceRefresh = false) => {
+      try {
+        const res = await fetchCachedEndpoint('/api/v1/data/bookings', { forceRefresh });
+        if (active && res?.data) {
+          ingestBookingSnapshot(normalizeBookingsList(res.data));
+        }
+      } catch {
+        // non-blocking background alert poll
+      }
+    };
+    pollAlerts(false);
+    const timer = setInterval(() => pollAlerts(true), 15000);
+    const onFocus = () => pollAlerts(true);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [location.pathname, ingestBookingSnapshot]);
 
   // Clean, focused navigation containing exactly what is needed
   const navSections = useMemo(() => [
@@ -266,10 +314,96 @@ const DashboardLayout = () => {
             <SettingsPanel />
 
             {/* Notification Center */}
-            <button className="relative rounded-xl p-2.5 text-slate-400 dark:text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-600 dark:hover:text-slate-300 border border-slate-100 dark:border-slate-800 transition-all cursor-pointer">
-              <Bell className="h-4.5 w-4.5" />
-              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-rose-500 border-2 border-white dark:border-slate-900"></span>
-            </button>
+            <div className="relative" ref={bellRef}>
+              <button
+                type="button"
+                onClick={() => setIsBellOpen((v) => !v)}
+                className="relative rounded-xl p-2.5 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 border border-slate-100 dark:border-slate-800 transition-all cursor-pointer"
+                aria-label="Booking alerts"
+              >
+                <Bell className="h-4.5 w-4.5" />
+                {unreadAlertCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-rose-500 text-white text-[10px] font-extrabold border-2 border-white dark:border-slate-900">
+                    {unreadAlertCount > 99 ? '99+' : unreadAlertCount}
+                  </span>
+                )}
+              </button>
+
+              {isBellOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl z-50 overflow-hidden">
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100 dark:border-slate-800">
+                    <div>
+                      <h4 className="text-xs font-extrabold text-slate-900 dark:text-white">Booking Alerts</h4>
+                      <p className="text-[10px] text-slate-500">
+                        {unreadAlertCount > 0 ? `${unreadAlertCount} unread` : 'All caught up'} • Deduplicated live feed
+                      </p>
+                    </div>
+                    {unreadAlertCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={markAllAlertsRead}
+                        className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-600 dark:text-violet-400 hover:underline cursor-pointer"
+                      >
+                        <CheckCheck className="h-3 w-3" /> Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-96 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                    {bookingAlerts.length > 0 ? (
+                      bookingAlerts.slice(0, 20).map((alert) => {
+                        const isRead = readAlertKeys.has(alert.key);
+                        const rel = formatRelativeTime(alert.timestamp);
+                        const IconComp =
+                          alert.type === 'cancelled'
+                            ? XCircle
+                            : alert.type === 'rejected'
+                            ? AlertTriangle
+                            : Clock;
+                        const iconTint =
+                          alert.type === 'cancelled'
+                            ? 'text-rose-600 bg-rose-50 dark:bg-rose-950/40'
+                            : alert.type === 'rejected'
+                            ? 'text-orange-600 bg-orange-50 dark:bg-orange-950/40'
+                            : alert.type === 'rescheduled'
+                            ? 'text-amber-600 bg-amber-50 dark:bg-amber-950/40'
+                            : 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/40';
+                        return (
+                          <button
+                            key={alert.key}
+                            type="button"
+                            onClick={() => {
+                              markAlertRead(alert.key);
+                              setIsBellOpen(false);
+                              navigate(`/dashboard/bookings?bookingId=${encodeURIComponent(alert.bookingId)}`);
+                            }}
+                            className={`w-full text-left px-4 py-3 flex items-start gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer ${
+                              isRead ? 'opacity-70' : 'bg-violet-50/30 dark:bg-violet-950/10'
+                            }`}
+                          >
+                            <span className={`p-1.5 rounded-lg shrink-0 mt-0.5 ${iconTint}`}>
+                              <IconComp className="h-3.5 w-3.5" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{alert.title}</span>
+                                {!isRead && <span className="h-2 w-2 rounded-full bg-violet-600 shrink-0" />}
+                              </div>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-400 line-clamp-2 mt-0.5">{alert.message}</p>
+                              <div className="text-[10px] text-slate-400 mt-1">{rel || 'Just now'}</div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <div className="px-4 py-10 text-center text-xs text-slate-400">
+                        No pending, rejected, rescheduled, or cancelled alerts.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Profile Dropdown Indicator */}
             <div className="flex items-center gap-3 pl-3 border-l border-slate-100 dark:border-slate-800">
