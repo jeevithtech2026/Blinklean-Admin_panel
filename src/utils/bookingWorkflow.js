@@ -257,7 +257,9 @@ export async function updateBookingStatusApi(bookingId, payload = {}) {
     safePayload.partnerId = normalizePartnerId(safePayload.partnerId);
   }
 
-  const res = await axiosInstance.patch(
+  // Use PUT because the production AWS API Gateway CORS preflight currently allows GET,POST,PUT,DELETE,OPTIONS
+  // (the Express backend binds both PUT and PATCH /bookings/:bookingId/status to the same handler).
+  const res = await axiosInstance.put(
     `/api/v1/data/bookings/${encodeURIComponent(bookingId)}/status`,
     safePayload
   );
