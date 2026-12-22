@@ -4,7 +4,9 @@ const { sesClient } = require('../config/ses');
 const { dynamoDB } = require('../config/dynamodb');
 
 const DEFAULT_ADMIN_EMAILS = ['jeevith@blinklean.com', 'sunil@blinklean.com'];
-const DEFAULT_MAX_AGE_MINUTES = 180; // Only auto-email bookings created in the last 3 hours
+const DEFAULT_MAX_AGE_MINUTES = 24 * 60; // Auto-email bookings created within the last 24 hours
+const FAILED_RETRY_COOLDOWN_MS = 15 * 60 * 1000; // Retry failed auto-emails after 15 minutes
+const AUTO_DISPATCH_TIMEOUT_MS = 4500; // Complete inside Lambda lifecycle without slowing GET /bookings
 const inFlightBookingIds = new Set();
 
 function getAdminNotificationRecipients() {
@@ -78,11 +80,21 @@ function parseTsMs(raw) {
 
 function toListText(val) {
   if (!val) return '';
-  if (Array.isArray(val)) return val.map((v) => (typeof v === 'object' ? (v?.name || v?.label || v?.category || JSON.stringify(v)) : String(v))).filter(Boolean).join(', ');
+  if (Array.isArray(val)) {
+    return val
+      .map((v) => (typeof v === 'object' ? (v?.name || v?.label || v?.category || JSON.stringify(v)) : String(v)))
+      .filter(Boolean)
+      .join(', ');
+  }
   return String(val).trim();
 }
 
-function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
+function isValidEmail(email) {
+  return Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim()));
+}
+
+function buildBookingEmailContent(booking = {}, { isResend = false, audience = 'admin' } = {}) {
+  const isCustomer = audience === 'customer';
   const bookingId = booking.bookingId || booking.id || 'N/A';
   const isScrap = Boolean(
     booking.isRecycle === true ||
@@ -111,7 +123,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
   const couponCode = booking.couponCode || '';
   const partnerId = !booking.partnerId || String(booking.partnerId).toUpperCase() === 'UNASSIGNED' ? 'UNASSIGNED' : booking.partnerId;
   const partnerLabel = partnerId === 'UNASSIGNED'
-    ? 'Unassigned'
+    ? 'To be assigned shortly'
     : `${booking.assignedPartnerName || booking.partnerName || partnerId}${booking.assignedPartnerPhone || booking.partnerPhone ? ` (${booking.assignedPartnerPhone || booking.partnerPhone})` : ''}`;
 
   const date = booking.date || booking.preferredDate || booking.preferred_date || '—';
@@ -124,14 +136,27 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
   const createdAt = formatIst(booking.createdAt || booking.updatedAt || new Date().toISOString());
 
   const adminBaseUrl = (process.env.ADMIN_PANEL_URL || '').replace(/\/+$/, '');
-  const adminLink = adminBaseUrl ? `${adminBaseUrl}/dashboard/bookings?bookingId=${encodeURIComponent(bookingId)}` : '';
+  const adminLink = !isCustomer && adminBaseUrl
+    ? `${adminBaseUrl}/dashboard/bookings?bookingId=${encodeURIComponent(bookingId)}`
+    : '';
 
   const subjectPrefix = isResend ? '[Resend] ' : '';
-  const subject = `${subjectPrefix}New ${serviceTypeLabel} Booking: ${bookingId} — ${customerName} (${serviceName})`;
+  const subject = isCustomer
+    ? `${subjectPrefix}BlinKlean Booking Confirmation: ${bookingId} (${serviceName})`
+    : `${subjectPrefix}New ${serviceTypeLabel} Booking: ${bookingId} — ${customerName} (${serviceName})`;
+
+  const heading = isCustomer
+    ? `Booking Confirmed: ${bookingId}`
+    : `${isResend ? 'Booking Copy: ' : 'New Booking: '}${bookingId}`;
+
+  const eyebrow = isCustomer
+    ? `BlinKlean Booking Confirmation • ${serviceTypeLabel}`
+    : `BlinKlean Admin Notification • ${serviceTypeLabel}`;
 
   const textLines = [
-    `New BlinKlean ${serviceTypeLabel} Booking`,
+    eyebrow,
     `========================================`,
+    ...(isCustomer ? [`Hi ${customerName},`, `Thank you for booking with BlinKlean! Here are your booking details:`, ``] : []),
     `Booking ID: ${bookingId}`,
     `Service: ${serviceName}${subService ? ` — ${subService}` : ''}`,
     `Type: ${serviceTypeLabel}`,
@@ -145,7 +170,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
     `Email: ${customerEmail}`,
     `City / Pincode: ${[customerCity, pincode].filter(Boolean).join(' - ') || '—'}`,
     `Address: ${address}`,
-    ...(mapsUrl ? [`Google Maps: ${mapsUrl}`] : []),
+    ...(mapsUrl && !isCustomer ? [`Google Maps: ${mapsUrl}`] : []),
     ``,
     `Schedule & Service Details`,
     `--------------------------`,
@@ -161,7 +186,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
     `Amount / Estimate: ${formatInr(amount)}`,
     `Payment: ${paymentMethod} (${paymentStatus})`,
     ...(couponCode ? [`Coupon: ${couponCode}`] : []),
-    `Partner: ${partnerLabel}`,
+    `Partner: ${partnerId === 'UNASSIGNED' && !isCustomer ? 'Unassigned' : partnerLabel}`,
     ...(adminLink ? [``, `Open in Admin Panel: ${adminLink}`] : []),
   ];
 
@@ -179,10 +204,10 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
   <div style="max-width:640px;margin:24px auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 4px 12px rgba(15,23,42,0.06);">
     <div style="background:${isScrap ? '#047857' : '#5b21b6'};padding:20px 24px;color:#ffffff;">
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.9;">
-        BlinKlean Admin Notification • ${escapeHtml(serviceTypeLabel)}
+        ${escapeHtml(eyebrow)}
       </div>
       <h1 style="margin:6px 0 0;font-size:20px;font-weight:800;">
-        ${isResend ? 'Booking Copy: ' : 'New Booking: '}${escapeHtml(bookingId)}
+        ${escapeHtml(heading)}
       </h1>
       <div style="margin-top:4px;font-size:13px;opacity:0.92;">
         ${escapeHtml(serviceName)}${subService ? ` — ${escapeHtml(subService)}` : ''}
@@ -190,6 +215,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
     </div>
 
     <div style="padding:20px 24px;">
+      ${isCustomer ? `<p style="margin:0 0 14px;font-size:13px;color:#334155;">Hi <strong>${escapeHtml(customerName)}</strong>, thank you for choosing BlinKlean. Here is your booking summary:</p>` : ''}
       <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
         ${row('Status', `<span style="display:inline-block;padding:2px 8px;border-radius:6px;background:#fef3c7;color:#92400e;font-size:11px;font-weight:700;">${escapeHtml(status)}</span>`)}
         ${row('Booked At', escapeHtml(createdAt))}
@@ -197,7 +223,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
         ${row('Customer Phone', customerPhone !== '—' ? `<a href="tel:${escapeHtml(customerPhone)}" style="color:#4f46e5;text-decoration:none;">${escapeHtml(customerPhone)}</a>` : '—')}
         ${row('Customer Email', escapeHtml(customerEmail))}
         ${row('City / Pincode', escapeHtml([customerCity, pincode].filter(Boolean).join(' - ') || '—'))}
-        ${row('Address', `${escapeHtml(address)}${mapsUrl ? `<br /><a href="${escapeHtml(mapsUrl)}" style="color:#4f46e5;font-size:12px;">Open in Google Maps</a>` : ''}`)}
+        ${row('Address', `${escapeHtml(address)}${mapsUrl && !isCustomer ? `<br /><a href="${escapeHtml(mapsUrl)}" style="color:#4f46e5;font-size:12px;">Open in Google Maps</a>` : ''}`)}
         ${row('Preferred / Arrival Slot', escapeHtml(`${date} • ${time}`))}
         ${servicePin ? row('Service PIN', `<code style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-weight:700;">${escapeHtml(servicePin)}</code>`) : ''}
         ${materials ? row(isScrap ? 'Selected Materials' : 'Add-ons / Materials', escapeHtml(materials)) : ''}
@@ -206,7 +232,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
         ${greenClub ? row('Green Club Donation', escapeHtml(typeof greenClub === 'boolean' ? 'Opted in (voluntary doorstep donation)' : String(greenClub))) : ''}
         ${row(isScrap ? 'Predicted / Amount' : 'Amount', `<span style="color:#047857;font-size:15px;font-weight:800;">${escapeHtml(formatInr(amount))}</span>`)}
         ${row('Payment', escapeHtml(`${paymentMethod} (${paymentStatus})${couponCode ? ` • Coupon: ${couponCode}` : ''}`))}
-        ${row('Assigned Partner', escapeHtml(partnerLabel))}
+        ${row('Assigned Partner', escapeHtml(partnerId === 'UNASSIGNED' && !isCustomer ? 'Unassigned' : partnerLabel))}
       </table>
 
       ${adminLink ? `
@@ -217,7 +243,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false } = {}) {
       </div>` : ''}
 
       <p style="margin:20px 0 0;font-size:11px;color:#94a3b8;text-align:center;">
-        Automated AWS SES notification from BlinKlean Admin Panel.
+        ${isCustomer ? 'Thank you for choosing BlinKlean! For help, reply to this email or contact support.' : 'Automated AWS SES notification from BlinKlean Admin Panel.'}
       </p>
     </div>
   </div>
@@ -248,26 +274,33 @@ async function sendBookingAdminEmail(booking, { force = false, recipientsOverrid
   try {
     // Atomically claim the booking in DynamoDB to prevent duplicate emails across concurrent Lambda invocations
     if (!force) {
+      const staleRetryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
       try {
         await dynamoDB.send(new UpdateCommand({
           TableName: 'bookings',
           Key: { bookingId },
           UpdateExpression: 'SET adminEmailStatus = :sending, adminEmailAttemptedAt = :now',
-          ConditionExpression: 'attribute_not_exists(adminEmailSentAt) AND (attribute_not_exists(adminEmailStatus) OR adminEmailStatus <> :sending)',
+          ConditionExpression:
+            'attribute_not_exists(adminEmailSentAt) AND (attribute_not_exists(adminEmailStatus) OR (adminEmailStatus = :failed AND adminEmailAttemptedAt < :stale) OR (adminEmailStatus <> :sending AND adminEmailStatus <> :failed))',
           ExpressionAttributeValues: {
             ':sending': 'sending',
+            ':failed': 'failed',
             ':now': nowIso,
+            ':stale': staleRetryBefore,
           },
         }));
       } catch (condErr) {
         if (condErr.name === 'ConditionalCheckFailedException') {
-          return { sent: false, skipped: true, reason: 'Already claimed or sent by another instance' };
+          return { sent: false, skipped: true, reason: 'Already claimed, sent, or awaiting retry cooldown' };
         }
         throw condErr;
       }
     }
 
-    const { subject, html, text } = buildBookingEmailContent(booking, { isResend: force && Boolean(booking.adminEmailSentAt) });
+    const { subject, html, text } = buildBookingEmailContent(booking, {
+      isResend: force && Boolean(booking.adminEmailSentAt),
+      audience: 'admin',
+    });
 
     const sesRes = await sesClient.send(new SendEmailCommand({
       Source: sender,
@@ -329,31 +362,123 @@ async function sendBookingAdminEmail(booking, { force = false, recipientsOverrid
 }
 
 /**
- * Automatically email recent newly created bookings that haven't been emailed to admins yet.
- * Caps to 5 per pass so polling never blocks or bursts SES limits.
+ * Send a booking confirmation email directly to the customer's email address via AWS SES
+ * and record per-channel status on the booking item.
  */
-async function dispatchPendingNewBookingEmails(bookings = []) {
-  if (!isAutoEmailEnabled() || !Array.isArray(bookings) || bookings.length === 0) {
-    return;
+async function sendCustomerBookingConfirmationEmail(booking, { isResend = true } = {}) {
+  const bookingId = booking?.bookingId || booking?.orderId || booking?.id;
+  const recipient = String(booking?.customerEmail || booking?.email || '').trim().toLowerCase();
+  const sender = getSenderEmail();
+
+  if (!isValidEmail(recipient)) {
+    return { sent: false, skipped: true, reason: 'No valid customerEmail on booking' };
   }
 
-  const cutoffMs = Date.now() - getMaxAgeMs();
+  const { subject, html, text } = buildBookingEmailContent(booking, {
+    isResend,
+    audience: 'customer',
+  });
+
+  const sesRes = await sesClient.send(new SendEmailCommand({
+    Source: sender,
+    Destination: { ToAddresses: [recipient] },
+    Message: {
+      Subject: { Data: subject, Charset: 'UTF-8' },
+      Body: {
+        Html: { Data: html, Charset: 'UTF-8' },
+        Text: { Data: text, Charset: 'UTF-8' },
+      },
+    },
+  }));
+
+  const sentAtIso = new Date().toISOString();
+  if (bookingId) {
+    try {
+      await dynamoDB.send(new UpdateCommand({
+        TableName: 'bookings',
+        Key: { bookingId },
+        UpdateExpression: 'SET customerEmailSentAt = :sentAt, customerEmailStatus = :status, customerEmailMessageId = :msgId',
+        ExpressionAttributeValues: {
+          ':sentAt': sentAtIso,
+          ':status': 'sent',
+          ':msgId': sesRes.MessageId || '',
+        },
+      }));
+    } catch (dbErr) {
+      console.warn('[CustomerEmail/SES] Could not update booking record:', dbErr.message);
+    }
+  }
+
+  return {
+    sent: true,
+    bookingId,
+    recipient,
+    sender,
+    messageId: sesRes.MessageId || '',
+    sentAt: sentAtIso,
+  };
+}
+
+/**
+ * Automatically email recent newly created bookings that haven't been emailed to admins yet.
+ * Retries previously failed bookings after a 15-minute cooldown so once IAM/SES is fixed
+ * recent bookings deliver automatically. Awaited with a tight timeout so AWS Lambda does
+ * not freeze the container before SES finishes.
+ */
+async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, maxAgeMinutes, retryFailed = false, awaitCompletion = true } = {}) {
+  if (!isAutoEmailEnabled() || !Array.isArray(bookings) || bookings.length === 0) {
+    return { attempted: 0, sent: 0, failed: 0, results: [] };
+  }
+
+  const now = Date.now();
+  const maxAgeMs = maxAgeMinutes && maxAgeMinutes > 0 ? maxAgeMinutes * 60 * 1000 : getMaxAgeMs();
+  const cutoffMs = now - maxAgeMs;
+
   const candidates = bookings
     .filter((b) => {
       if (!b?.bookingId) return false;
       if (b.adminEmailSentAt) return false;
-      if (b.adminEmailStatus === 'sending' || b.adminEmailStatus === 'failed') return false;
+      if (b.adminEmailStatus === 'sending') return false;
+      if (b.adminEmailStatus === 'failed' && !retryFailed) {
+        const lastAttempt = parseTsMs(b.adminEmailAttemptedAt);
+        if (lastAttempt && now - lastAttempt < FAILED_RETRY_COOLDOWN_MS) {
+          return false;
+        }
+      }
       const createdMs = parseTsMs(b.createdAt || b.updatedAt);
       if (!createdMs || createdMs < cutoffMs) return false;
       return true;
     })
-    .slice(0, 5);
+    .slice(0, maxCount);
 
-  if (candidates.length === 0) return;
+  if (candidates.length === 0) {
+    return { attempted: 0, sent: 0, failed: 0, results: [] };
+  }
 
-  await Promise.allSettled(
-    candidates.map((booking) => sendBookingAdminEmail(booking, { force: false }))
-  );
+  const work = Promise.allSettled(
+    candidates.map((booking) => sendBookingAdminEmail(booking, { force: retryFailed }))
+  ).then((settled) => {
+    const results = settled.map((item, idx) =>
+      item.status === 'fulfilled'
+        ? item.value
+        : { sent: false, bookingId: candidates[idx]?.bookingId, error: item.reason?.message || 'Failed' }
+    );
+    const sent = results.filter((r) => r?.sent).length;
+    const failed = results.filter((r) => r && !r.sent && !r.skipped).length;
+    return { attempted: candidates.length, sent, failed, results };
+  });
+
+  if (!awaitCompletion) {
+    work.catch((err) => console.warn('[AdminEmail/AutoDispatch] Warning:', err.message));
+    return { attempted: candidates.length, sent: 0, failed: 0, background: true, results: [] };
+  }
+
+  return Promise.race([
+    work,
+    new Promise((resolve) =>
+      setTimeout(() => resolve({ attempted: candidates.length, sent: 0, failed: 0, timedOut: true, results: [] }), AUTO_DISPATCH_TIMEOUT_MS)
+    ),
+  ]);
 }
 
 module.exports = {
@@ -361,7 +486,9 @@ module.exports = {
   getAdminNotificationRecipients,
   getSenderEmail,
   isAutoEmailEnabled,
+  isValidEmail,
   buildBookingEmailContent,
   sendBookingAdminEmail,
+  sendCustomerBookingConfirmationEmail,
   dispatchPendingNewBookingEmails,
 };

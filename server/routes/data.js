@@ -15,7 +15,9 @@ const {
   getAdminNotificationRecipients,
   getSenderEmail,
   isAutoEmailEnabled,
+  isValidEmail,
   sendBookingAdminEmail,
+  sendCustomerBookingConfirmationEmail,
   dispatchPendingNewBookingEmails,
 } = require('../utils/emailService');
 
@@ -1207,8 +1209,12 @@ router.get('/bookings', async (req, res) => {
       return tB - tA;
     });
 
-    // Automatically email recent newly created bookings to admin emails (non-blocking, deduplicated in DynamoDB)
-    dispatchPendingNewBookingEmails(normalizedBookings).catch((emailErr) => {
+    // Automatically email recent newly created bookings (last 24h, deduplicated in DynamoDB).
+    // Awaited with a 4.5s ceiling so AWS Lambda does not freeze the container before SES finishes.
+    await dispatchPendingNewBookingEmails(normalizedBookings, {
+      maxCount: 3,
+      awaitCompletion: true,
+    }).catch((emailErr) => {
       console.warn('[AdminEmail/AutoDispatch] Warning:', emailErr.message);
     });
 
@@ -1218,6 +1224,7 @@ router.get('/bookings', async (req, res) => {
       data: normalizedBookings,
       adminEmailConfig: {
         enabled: isAutoEmailEnabled(),
+        sender: getSenderEmail(),
         recipients: getAdminNotificationRecipients(),
       },
     });
@@ -1262,6 +1269,37 @@ router.post('/bookings/notify-admins', async (req, res) => {
   } catch (err) {
     console.error('[AdminEmail/Webhook] Error:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/v1/data/bookings/send-pending-admin-emails - Flush/retry unsent recent booking emails
+router.post('/bookings/send-pending-admin-emails', async (req, res) => {
+  try {
+    const rawBookings = await safeScanAll('bookings', { bypassCache: true });
+    const maxAgeMinutes = Number(req.body?.maxAgeMinutes) || 24 * 60;
+    const maxCount = Math.min(20, Number(req.body?.maxCount) || 10);
+    const retryFailed = req.body?.retryFailed !== false;
+
+    const realBookings = rawBookings
+      .filter((b) => !isSkeletonBooking(b))
+      .sort((a, b) => parseTimestampMs(b.createdAt || b.updatedAt) - parseTimestampMs(a.createdAt || a.updatedAt));
+
+    const summary = await dispatchPendingNewBookingEmails(realBookings, {
+      maxAgeMinutes,
+      maxCount,
+      retryFailed,
+      awaitCompletion: true,
+    });
+    invalidateCache('bookings');
+    res.json({
+      success: summary.failed === 0,
+      sender: getSenderEmail(),
+      recipients: getAdminNotificationRecipients(),
+      ...summary,
+    });
+  } catch (err) {
+    console.error('[AdminEmail/Flush] Error:', err.message);
+    res.status(502).json({ success: false, error: err.message });
   }
 });
 
@@ -1483,13 +1521,37 @@ async function handleUpdateBookingStatus(req, res) {
 router.patch('/bookings/:bookingId/status', handleUpdateBookingStatus);
 router.put('/bookings/:bookingId/status', handleUpdateBookingStatus);
 
-// POST /api/v1/data/notifications/booking-confirmation - Forward resend confirmation to AWS Customer/Booking API
+// POST /api/v1/data/notifications/booking-confirmation - Send customer email via AWS SES + forward WhatsApp/SMS if upstream route exists
 router.post('/notifications/booking-confirmation', async (req, res) => {
+  const payload = req.body || {};
   const upstreamBase = (process.env.BOOKING_API_BASE_URL || 'https://c6y79zv4ng.execute-api.ap-south-1.amazonaws.com/v1').replace(/\/+$/, '');
   const targetUrl = `${upstreamBase}/notifications/booking-confirmation`;
+  const delivery = {};
+  let emailSent = false;
+  let emailError = '';
+
+  // 1. Send customer confirmation email directly via AWS SES (works even when c6y79zv4ng route isn't deployed)
+  const customerEmail = String(payload.customerEmail || payload.email || '').trim();
+  if (isValidEmail(customerEmail)) {
+    try {
+      const emailRes = await sendCustomerBookingConfirmationEmail(payload, { isResend: true });
+      delivery.email = { status: 'sent', recipient: emailRes.recipient, messageId: emailRes.messageId };
+      emailSent = true;
+    } catch (sesErr) {
+      emailError = sesErr.message || 'SES email send failed';
+      delivery.email = { status: 'failed', recipient: customerEmail, error: emailError };
+    }
+  } else {
+    delivery.email = { status: 'skipped', reason: 'No valid customerEmail on booking' };
+  }
+
+  // 2. Also attempt upstream Customer/Booking Lambda for WhatsApp/SMS if deployed
+  let upstreamOk = false;
+  let upstreamStatus = null;
+  let upstreamError = '';
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const upstreamRes = await fetch(targetUrl, {
         method: 'POST',
@@ -1497,38 +1559,53 @@ router.post('/notifications/booking-confirmation', async (req, res) => {
           'Content-Type': 'application/json',
           ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
         },
-        body: JSON.stringify(req.body || {}),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      upstreamStatus = upstreamRes.status;
       const text = await upstreamRes.text();
       let json = null;
       try { json = JSON.parse(text); } catch (_) {}
-
-      if (!upstreamRes.ok) {
-        return res.status(upstreamRes.status).json({
-          success: false,
-          upstreamStatus: upstreamRes.status,
-          error: json?.message || json?.error || (upstreamRes.status === 404
-            ? 'Booking confirmation notification Lambda route (/v1/notifications/booking-confirmation) is not deployed yet.'
-            : `Upstream notification API returned HTTP ${upstreamRes.status}`),
-          details: json || text,
-        });
+      if (upstreamRes.ok) {
+        upstreamOk = true;
+        delivery.whatsapp_sms = { status: 'sent', details: json || text };
+      } else {
+        upstreamError = json?.message || json?.error || `HTTP ${upstreamRes.status}`;
+        delivery.whatsapp_sms = {
+          status: upstreamRes.status === 403 || upstreamRes.status === 404 ? 'route_not_deployed' : 'failed',
+          httpStatus: upstreamRes.status,
+          error: upstreamError,
+        };
       }
-
-      return res.status(200).json({
-        success: true,
-        ...(json || { message: 'Confirmation notification dispatched.' }),
-      });
     } finally {
       clearTimeout(timer);
     }
   } catch (err) {
-    console.warn('[Notifications] Resend confirmation error:', err.message);
-    return res.status(502).json({
-      success: false,
-      error: `Failed to reach notification endpoint (${targetUrl}): ${err.message}`,
+    upstreamError = err.message;
+    delivery.whatsapp_sms = { status: 'unreachable', error: err.message };
+  }
+
+  if (emailSent || upstreamOk) {
+    return res.status(200).json({
+      success: true,
+      message: emailSent && upstreamOk
+        ? `Confirmation sent to ${customerEmail} (email + WhatsApp/SMS).`
+        : emailSent
+        ? `Confirmation email sent to ${customerEmail} via AWS SES (WhatsApp/SMS route not deployed on booking API yet).`
+        : 'Confirmation dispatched via booking notification API.',
+      delivery,
     });
   }
+
+  return res.status(emailError ? 502 : (upstreamStatus || 502)).json({
+    success: false,
+    error: emailError
+      ? `Customer email failed via AWS SES: ${emailError}`
+      : upstreamError
+      ? `Notification route (${targetUrl}) is not deployed or failed: ${upstreamError}`
+      : 'No valid customer email address and notification API is unavailable.',
+    delivery,
+  });
 });
 
 // ─── PARTNER LOCATIONS ────────────────────────────────────────────────────────
