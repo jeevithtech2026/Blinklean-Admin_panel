@@ -8,7 +8,7 @@ def deploy_lambda():
     if os.path.exists(lambda_zip):
         os.remove(lambda_zip)
 
-    include_dirs = ['config', 'middleware', 'routes', 'utils', 'node_modules']
+    include_dirs = ['config', 'middleware', 'routes', 'scripts', 'utils', 'node_modules']
     include_files = ['index.js', 'lambda.js', 'package.json']
 
     print('Creating lambda zip...')

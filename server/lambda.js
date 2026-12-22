@@ -61,6 +61,12 @@ async function loadSecrets() {
 }
 
 exports.handler = async (event, context) => {
+  // Handle DynamoDB Stream events directly (instant <1s booking admin emails to jeevith@blinklean.com & sunil@blinklean.com)
+  if (Array.isArray(event?.Records) && event.Records.length > 0 && event.Records[0]?.eventSource === 'aws:dynamodb') {
+    const { handler: streamHandler } = require('./scripts/bookingAdminEmailLambda');
+    return streamHandler(event, context);
+  }
+
   if (!serverlessExpressInstance) {
     await loadSecrets();
     // Require the Express app only after secrets have been injected into process.env

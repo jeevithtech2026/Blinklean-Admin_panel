@@ -14,26 +14,42 @@
 const { unmarshall } = require('@aws-sdk/util-dynamodb');
 const { sendBookingAdminEmail } = require('../utils/emailService');
 
+function hasBookingIdentity(booking) {
+  return Boolean(
+    (booking?.customerName && String(booking.customerName).trim()) ||
+    (booking?.customerPhone && String(booking.customerPhone).trim()) ||
+    (booking?.serviceName && String(booking.serviceName).trim())
+  );
+}
+
 exports.handler = async (event) => {
   const records = event?.Records || [];
   const results = [];
 
   for (const record of records) {
-    if (record.eventName !== 'INSERT') continue;
+    // Handle INSERT and also MODIFY (in case a booking is inserted minimal then enriched);
+    // sendBookingAdminEmail atomically deduplicates per recipient in DynamoDB so duplicates never send.
+    if (record.eventName !== 'INSERT' && record.eventName !== 'MODIFY') continue;
     const newImage = record.dynamodb?.NewImage;
     if (!newImage) continue;
 
     const booking = unmarshall(newImage);
-    // Skip empty/skeleton GPS rows
-    const hasIdentity = Boolean(
-      (booking.customerName && String(booking.customerName).trim()) ||
-      (booking.customerPhone && String(booking.customerPhone).trim()) ||
-      (booking.serviceName && String(booking.serviceName).trim())
-    );
-    if (!hasIdentity) continue;
+    if (!hasBookingIdentity(booking)) continue;
+
+    // Skip already-sent, sending, partial, or failed records to avoid self-triggering MODIFY loops
+    // (EventBridge / retry handles failed & partial retries cleanly after cooldown).
+    if (['sent', 'sending', 'partial', 'failed'].includes(booking.adminEmailStatus)) continue;
+
+    // On MODIFY, only react when a previously empty/skeleton record gained booking identity
+    if (record.eventName === 'MODIFY') {
+      const oldImage = record.dynamodb?.OldImage ? unmarshall(record.dynamodb.OldImage) : null;
+      if (oldImage && hasBookingIdentity(oldImage)) {
+        continue;
+      }
+    }
 
     const result = await sendBookingAdminEmail(booking, { force: false });
-    results.push({ bookingId: booking.bookingId || booking.id, ...result });
+    results.push({ bookingId: booking.bookingId || booking.id, eventName: record.eventName, ...result });
   }
 
   return { statusCode: 200, processed: results.length, results };
