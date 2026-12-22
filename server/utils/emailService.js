@@ -253,19 +253,26 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
   return { subject, html, text: textLines.join('\n') };
 }
 
-async function sendBookingAdminEmail(booking, { force = false, recipientsOverride } = {}) {
+async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = false, recipientsOverride } = {}) {
   const bookingId = booking?.bookingId || booking?.id;
   if (!bookingId) {
     return { sent: false, skipped: true, reason: 'Missing bookingId' };
   }
 
-  const recipients = Array.isArray(recipientsOverride) && recipientsOverride.length > 0
+  const allRecipients = Array.isArray(recipientsOverride) && recipientsOverride.length > 0
     ? recipientsOverride
     : getAdminNotificationRecipients();
   const sender = getSenderEmail();
 
-  if (!force && (booking.adminEmailSentAt || inFlightBookingIds.has(bookingId))) {
-    return { sent: false, skipped: true, reason: 'Already sent or in progress' };
+  const alreadySentTo = (!force && Array.isArray(booking.adminEmailSentTo))
+    ? booking.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
+    : [];
+  const pendingRecipients = force
+    ? allRecipients
+    : allRecipients.filter((e) => !alreadySentTo.includes(String(e).trim().toLowerCase()));
+
+  if (!force && (pendingRecipients.length === 0 || inFlightBookingIds.has(bookingId))) {
+    return { sent: false, skipped: true, reason: 'Already sent to all recipients or in progress' };
   }
 
   const nowIso = new Date().toISOString();
@@ -273,7 +280,7 @@ async function sendBookingAdminEmail(booking, { force = false, recipientsOverrid
 
   try {
     // Atomically claim the booking in DynamoDB to prevent duplicate emails across concurrent Lambda invocations
-    if (!force) {
+    if (!force && !bypassCooldown) {
       const staleRetryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
       try {
         await dynamoDB.send(new UpdateCommand({
@@ -281,10 +288,12 @@ async function sendBookingAdminEmail(booking, { force = false, recipientsOverrid
           Key: { bookingId },
           UpdateExpression: 'SET adminEmailStatus = :sending, adminEmailAttemptedAt = :now',
           ConditionExpression:
-            'attribute_not_exists(adminEmailSentAt) AND (attribute_not_exists(adminEmailStatus) OR (adminEmailStatus = :failed AND adminEmailAttemptedAt < :stale) OR (adminEmailStatus <> :sending AND adminEmailStatus <> :failed))',
+            'attribute_not_exists(adminEmailStatus) OR ((adminEmailStatus = :failed OR adminEmailStatus = :partial) AND adminEmailAttemptedAt < :stale) OR (adminEmailStatus <> :sending AND adminEmailStatus <> :failed AND adminEmailStatus <> :partial AND adminEmailStatus <> :sent)',
           ExpressionAttributeValues: {
             ':sending': 'sending',
             ':failed': 'failed',
+            ':partial': 'partial',
+            ':sent': 'sent',
             ':now': nowIso,
             ':stale': staleRetryBefore,
           },
@@ -298,44 +307,88 @@ async function sendBookingAdminEmail(booking, { force = false, recipientsOverrid
     }
 
     const { subject, html, text } = buildBookingEmailContent(booking, {
-      isResend: force && Boolean(booking.adminEmailSentAt),
+      isResend: force && alreadySentTo.length > 0,
       audience: 'admin',
     });
 
-    const sesRes = await sesClient.send(new SendEmailCommand({
-      Source: sender,
-      Destination: { ToAddresses: recipients },
-      Message: {
-        Subject: { Data: subject, Charset: 'UTF-8' },
-        Body: {
-          Html: { Data: html, Charset: 'UTF-8' },
-          Text: { Data: text, Charset: 'UTF-8' },
-        },
-      },
-    }));
+    // Send individually per admin email so one unverified address in SES sandbox never blocks the other
+    const settled = await Promise.allSettled(
+      pendingRecipients.map(async (recipient) => {
+        const sesRes = await sesClient.send(new SendEmailCommand({
+          Source: sender,
+          Destination: { ToAddresses: [recipient] },
+          Message: {
+            Subject: { Data: subject, Charset: 'UTF-8' },
+            Body: {
+              Html: { Data: html, Charset: 'UTF-8' },
+              Text: { Data: text, Charset: 'UTF-8' },
+            },
+          },
+        }));
+        return { recipient, messageId: sesRes.MessageId || '' };
+      })
+    );
 
-    const sentAtIso = new Date().toISOString();
+    const newlySent = [];
+    const failedTo = [];
+    const messageIds = [];
+    for (let i = 0; i < settled.length; i += 1) {
+      const outcome = settled[i];
+      const recipient = pendingRecipients[i];
+      if (outcome.status === 'fulfilled') {
+        newlySent.push(recipient);
+        if (outcome.value.messageId) messageIds.push(outcome.value.messageId);
+      } else {
+        failedTo.push({ email: recipient, error: outcome.reason?.message || 'SES send failed' });
+      }
+    }
+
+    const mergedSentTo = Array.from(new Set([...alreadySentTo, ...newlySent]));
+    const allDelivered = allRecipients.every((e) => mergedSentTo.includes(String(e).trim().toLowerCase()));
+    const status = allDelivered ? 'sent' : mergedSentTo.length > 0 ? 'partial' : 'failed';
+    const tsIso = new Date().toISOString();
+
+    if (allDelivered) {
+      await dynamoDB.send(new UpdateCommand({
+        TableName: 'bookings',
+        Key: { bookingId },
+        UpdateExpression: 'SET adminEmailSentAt = :sentAt, adminEmailSentTo = :sentTo, adminEmailStatus = :status, adminEmailMessageId = :msgId REMOVE adminEmailError, adminEmailFailedTo',
+        ExpressionAttributeValues: {
+          ':sentAt': tsIso,
+          ':sentTo': mergedSentTo,
+          ':status': 'sent',
+          ':msgId': messageIds.join(','),
+        },
+      }));
+      console.log(`[AdminEmail/SES] Sent booking ${bookingId} to ${mergedSentTo.join(', ')}`);
+      return { sent: true, status: 'sent', bookingId, recipients: mergedSentTo, sender, messageId: messageIds.join(','), sentAt: tsIso };
+    }
+
+    const errorSummary = failedTo.map((f) => `${f.email}: ${f.error}`).join(' | ');
     await dynamoDB.send(new UpdateCommand({
       TableName: 'bookings',
       Key: { bookingId },
-      UpdateExpression: 'SET adminEmailSentAt = :sentAt, adminEmailSentTo = :sentTo, adminEmailStatus = :status, adminEmailMessageId = :msgId REMOVE adminEmailError',
+      UpdateExpression: 'SET adminEmailStatus = :status, adminEmailSentTo = :sentTo, adminEmailFailedTo = :failedTo, adminEmailError = :err, adminEmailAttemptedAt = :now' + (mergedSentTo.length > 0 ? ', adminEmailSentAt = :sentAt' : ''),
       ExpressionAttributeValues: {
-        ':sentAt': sentAtIso,
-        ':sentTo': recipients,
-        ':status': 'sent',
-        ':msgId': sesRes.MessageId || '',
+        ':status': status,
+        ':sentTo': mergedSentTo,
+        ':failedTo': failedTo,
+        ':err': errorSummary.slice(0, 500),
+        ':now': tsIso,
+        ...(mergedSentTo.length > 0 ? { ':sentAt': tsIso } : {}),
       },
     }));
 
-    console.log(`[AdminEmail/SES] Sent booking ${bookingId} to ${recipients.join(', ')} (MessageId: ${sesRes.MessageId})`);
-    return {
-      sent: true,
-      bookingId,
-      recipients,
-      sender,
-      messageId: sesRes.MessageId || '',
-      sentAt: sentAtIso,
-    };
+    if (newlySent.length > 0) {
+      console.log(`[AdminEmail/SES] Partially sent booking ${bookingId} to ${newlySent.join(', ')}; failed: ${errorSummary}`);
+      return { sent: true, partial: true, status, bookingId, recipients: newlySent, failedTo, sender, messageId: messageIds.join(','), sentAt: tsIso, error: errorSummary };
+    }
+
+    console.warn(`[AdminEmail/SES] Failed sending booking ${bookingId}:`, errorSummary);
+    if (force) {
+      throw new Error(errorSummary);
+    }
+    return { sent: false, status: 'failed', bookingId, failedTo, error: errorSummary };
   } catch (err) {
     console.warn(`[AdminEmail/SES] Failed sending booking ${bookingId}:`, err.message);
     try {
@@ -437,9 +490,15 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
   const candidates = bookings
     .filter((b) => {
       if (!b?.bookingId) return false;
-      if (b.adminEmailSentAt) return false;
+      if (b.adminEmailStatus === 'sent') return false;
       if (b.adminEmailStatus === 'sending') return false;
-      if (b.adminEmailStatus === 'failed' && !retryFailed) {
+      const recipients = getAdminNotificationRecipients();
+      const sentTo = Array.isArray(b.adminEmailSentTo)
+        ? b.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
+        : [];
+      const missingRecipients = recipients.filter((e) => !sentTo.includes(e));
+      if (missingRecipients.length === 0) return false;
+      if ((b.adminEmailStatus === 'failed' || b.adminEmailStatus === 'partial') && !retryFailed) {
         const lastAttempt = parseTsMs(b.adminEmailAttemptedAt);
         if (lastAttempt && now - lastAttempt < FAILED_RETRY_COOLDOWN_MS) {
           return false;
@@ -456,7 +515,12 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
   }
 
   const work = Promise.allSettled(
-    candidates.map((booking) => sendBookingAdminEmail(booking, { force: retryFailed }))
+    candidates.map((booking) =>
+      sendBookingAdminEmail(booking, {
+        force: false,
+        bypassCooldown: retryFailed,
+      })
+    )
   ).then((settled) => {
     const results = settled.map((item, idx) =>
       item.status === 'fulfilled'
