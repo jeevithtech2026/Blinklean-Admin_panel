@@ -1,13 +1,13 @@
 const { SendEmailCommand } = require('@aws-sdk/client-ses');
-const { UpdateCommand } = require('@aws-sdk/lib-dynamodb');
+const { GetCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 const { sesClient } = require('../config/ses');
 const { dynamoDB } = require('../config/dynamodb');
 
 const DEFAULT_ADMIN_EMAILS = ['jeevith@blinklean.com', 'sunil@blinklean.com'];
-const DEFAULT_MAX_AGE_MINUTES = 24 * 60; // Auto-email bookings created within the last 24 hours
-const FAILED_RETRY_COOLDOWN_MS = 15 * 60 * 1000; // Retry failed auto-emails after 15 minutes
+const DEFAULT_MAX_AGE_MINUTES = 24 * 60; // Auto-email unsent new bookings created within the last 24 hours
+const FAILED_RETRY_COOLDOWN_MS = 15 * 60 * 1000; // Retry failed/partial emails after 15 minutes
 const AUTO_DISPATCH_TIMEOUT_MS = 4500; // Complete inside Lambda lifecycle without slowing GET /bookings
-const inFlightBookingIds = new Set();
+const inFlightBookingKeys = new Set();
 
 function getAdminNotificationRecipients() {
   const raw = process.env.ADMIN_NOTIFICATION_EMAIL || process.env.ADMIN_NOTIFICATION_EMAILS || '';
@@ -49,6 +49,31 @@ function formatInr(amount) {
   return `₹${num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function normalizeStatusKey(raw) {
+  const s = String(raw || 'pending').trim();
+  const key = s.toLowerCase().replace(/[\s_-]+/g, '');
+  if (!key || key === 'pending' || key === 'new' || key === 'unassigned') return 'pending';
+  if (key === 'accepted') return 'accepted';
+  if (key === 'scheduled') return 'scheduled';
+  if (key === 'enroute' || key === 'ontheway') return 'enRoute';
+  if (key === 'reached') return 'reached';
+  if (key === 'arrived') return 'arrived';
+  if (key === 'assessmentcompleted') return 'assessmentCompleted';
+  if (key === 'inprogress' || key === 'started' || key === 'weighing') return 'inProgress';
+  if (key === 'completed' || key === 'done') return 'completed';
+  if (key === 'rejected' || key === 'declined') return 'rejected';
+  if (key === 'cancelled' || key === 'canceled') return 'cancelled';
+  if (key === 'confirmed') return 'confirmed';
+  if (key === 'assigned') return 'assigned';
+  return s;
+}
+
+function normalizePartnerKey(raw) {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!s || s.toUpperCase() === 'UNASSIGNED' || s.toLowerCase() === 'null') return 'UNASSIGNED';
+  return s;
+}
+
 function formatIst(raw) {
   if (!raw) return '—';
   let s = String(raw).trim();
@@ -66,6 +91,40 @@ function formatIst(raw) {
     minute: '2-digit',
     hour12: true,
   })} IST`;
+}
+
+function formatSlotValue(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+    return formatIst(s);
+  }
+  return s;
+}
+
+function resolveBookingSlotText(booking = {}) {
+  const scheduledReadable = booking.scheduledArrivalTime || booking.scheduled_arrival_time;
+  const scheduledIso = booking.scheduledArrivalAt || booking.scheduled_arrival_at;
+  if (scheduledReadable) {
+    const count = Number(booking.arrivalUpdateCount ?? booking.arrival_update_count ?? 0);
+    return `${scheduledReadable}${count > 1 ? ` (Updated ${count}x)` : ' (Confirmed Arrival)'}`;
+  }
+  if (scheduledIso) {
+    return `${formatIst(scheduledIso)} (Confirmed Arrival)`;
+  }
+
+  const rawDate = booking.date || booking.preferredDate || booking.preferred_date || booking.pickupDate || booking.pickup_date || '';
+  const rawTime = booking.time || booking.preferredTimeSlot || booking.preferred_time_slot || booking.startTime || booking.start_time || booking.slot || '';
+  const dateLabel = formatSlotValue(rawDate);
+  const timeLabel = formatSlotValue(rawTime);
+
+  if (dateLabel && timeLabel) {
+    if (dateLabel === timeLabel || (String(rawDate).startsWith('20') && String(rawTime).startsWith('20') && String(rawDate).slice(0, 16) === String(rawTime).slice(0, 16))) {
+      return dateLabel;
+    }
+    return `${dateLabel} • ${timeLabel}`;
+  }
+  return dateLabel || timeLabel || '—';
 }
 
 function parseTsMs(raw) {
@@ -93,7 +152,151 @@ function isValidEmail(email) {
   return Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim()));
 }
 
-function buildBookingEmailContent(booking = {}, { isResend = false, audience = 'admin' } = {}) {
+/**
+ * Deterministic signature representing the business state of a booking that warrants
+ * an admin email. Deliberately excludes GPS coordinates (partnerLatitude/partnerLongitude),
+ * updatedAt-only bumps, and all adminEmail* / customerEmail* metadata to prevent spam & loops.
+ */
+function computeBookingUpdateSignature(booking = {}) {
+  const status = normalizeStatusKey(booking.status);
+  const partnerId = normalizePartnerKey(booking.partnerId ?? booking.partner_id);
+  const partnerName = String(booking.assignedPartnerName || booking.partnerName || '').trim();
+  const scheduledArrivalTime = String(booking.scheduledArrivalTime || booking.scheduled_arrival_time || '').trim();
+  const scheduledArrivalAt = String(booking.scheduledArrivalAt || booking.scheduled_arrival_at || '').trim();
+  const arrivalUpdateCount = Number(booking.arrivalUpdateCount ?? booking.arrival_update_count ?? 0) || 0;
+  const cancellationReason = String(booking.cancellationReason || booking.cancellation_reason || '').trim();
+  const rejectionReason = String(booking.rejectionReason || booking.rejection_reason || '').trim();
+  const statusReason = String(booking.statusReason || booking.status_reason || '').trim();
+  const totalWeightKg = String(booking.totalWeightKg ?? booking.total_weight_kg ?? booking.actualWeight ?? booking.actual_weight ?? '').trim();
+  const grossAmount = String(booking.grossAmount ?? booking.gross_amount ?? '').trim();
+  return [
+    status,
+    partnerId,
+    partnerName,
+    scheduledArrivalTime,
+    scheduledArrivalAt,
+    arrivalUpdateCount,
+    cancellationReason,
+    rejectionReason,
+    statusReason,
+    totalWeightKg,
+    grossAmount,
+  ].join('|');
+}
+
+function classifyBookingUpdateEvent(oldBooking = {}, newBooking = {}) {
+  const oldStatus = normalizeStatusKey(oldBooking.status);
+  const newStatus = normalizeStatusKey(newBooking.status);
+  const oldPartner = normalizePartnerKey(oldBooking.partnerId ?? oldBooking.partner_id);
+  const newPartner = normalizePartnerKey(newBooking.partnerId ?? newBooking.partner_id);
+  const oldArrCount = Number(oldBooking.arrivalUpdateCount ?? oldBooking.arrival_update_count ?? 0) || 0;
+  const newArrCount = Number(newBooking.arrivalUpdateCount ?? newBooking.arrival_update_count ?? 0) || 0;
+  const oldArrTime = String(oldBooking.scheduledArrivalTime || oldBooking.scheduledArrivalAt || '').trim();
+  const newArrTime = String(newBooking.scheduledArrivalTime || newBooking.scheduledArrivalAt || '').trim();
+
+  if (newStatus !== oldStatus) {
+    if (newStatus === 'cancelled') return 'cancelled';
+    if (newStatus === 'rejected') return 'rejected';
+    if (newStatus === 'completed') return 'completed';
+    if (newStatus === 'scheduled') return newArrCount > 1 ? 'rescheduled' : 'scheduled';
+    return 'status_update';
+  }
+  if (newArrCount > oldArrCount || (newArrTime && newArrTime !== oldArrTime)) {
+    return newArrCount > 1 ? 'rescheduled' : 'scheduled';
+  }
+  if (newPartner !== oldPartner) {
+    return 'partner_assigned';
+  }
+  return 'status_update';
+}
+
+/**
+ * Enrich raw DynamoDB Stream booking items with customerEmail (from Users) and
+ * partnerName/partnerPhone (from Partners) via cheap O(1) GetCommand lookups.
+ */
+async function enrichBookingForEmail(booking = {}) {
+  const enriched = { ...booking };
+  const tasks = [];
+
+  const needsUser =
+    enriched.userId &&
+    enriched.userId !== 'guest' &&
+    (!isValidEmail(enriched.customerEmail || enriched.email) || !enriched.customerPhone || enriched.customerPhone === '—');
+
+  if (needsUser) {
+    tasks.push(
+      dynamoDB.send(new GetCommand({ TableName: 'Users', Key: { userId: String(enriched.userId) } }))
+        .then((res) => {
+          const u = res.Item;
+          if (!u) return;
+          if (!isValidEmail(enriched.customerEmail) && isValidEmail(u.email)) {
+            enriched.customerEmail = String(u.email).trim();
+          }
+          if ((!enriched.customerPhone || enriched.customerPhone === '—') && (u.phone || u.phoneNumber)) {
+            enriched.customerPhone = String(u.phone || u.phoneNumber).trim();
+          }
+          if (!enriched.customerName && (u.name || u.fullName)) {
+            enriched.customerName = String(u.name || u.fullName).trim();
+          }
+        })
+        .catch(() => {})
+    );
+  }
+
+  const pid = normalizePartnerKey(enriched.partnerId ?? enriched.partner_id);
+  const needsPartner =
+    pid !== 'UNASSIGNED' &&
+    (!(enriched.assignedPartnerName || enriched.partnerName) || !(enriched.assignedPartnerPhone || enriched.partnerPhone));
+
+  if (needsPartner) {
+    tasks.push(
+      dynamoDB.send(new GetCommand({ TableName: 'Partners', Key: { id: pid } }))
+        .then((res) => {
+          const p = res.Item;
+          if (!p) return;
+          const pName = p.name || p.fullName || p.personalInfo?.name || '';
+          const pPhone = p.phoneNumber || p.phone || p.personalInfo?.phone || '';
+          if (!(enriched.assignedPartnerName || enriched.partnerName) && pName) {
+            enriched.partnerName = String(pName).trim();
+            enriched.assignedPartnerName = String(pName).trim();
+          }
+          if (!(enriched.assignedPartnerPhone || enriched.partnerPhone) && pPhone) {
+            enriched.partnerPhone = String(pPhone).trim();
+            enriched.assignedPartnerPhone = String(pPhone).trim();
+          }
+        })
+        .catch(() => {})
+    );
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+  return enriched;
+}
+
+function getEventPresentation(eventType, status, arrivalUpdateCount) {
+  switch (eventType) {
+    case 'cancelled':
+      return { tag: 'CANCELLED', bannerColor: '#be123c', badgeBg: '#ffe4e6', badgeColor: '#9f1239', titlePrefix: 'Booking Cancelled: ' };
+    case 'rejected':
+      return { tag: 'REJECTED', bannerColor: '#c2410c', badgeBg: '#ffedd5', badgeColor: '#9a3412', titlePrefix: 'Booking Rejected: ' };
+    case 'completed':
+      return { tag: 'COMPLETED', bannerColor: '#047857', badgeBg: '#d1fae5', badgeColor: '#065f46', titlePrefix: 'Booking Completed: ' };
+    case 'rescheduled':
+      return { tag: `RESCHEDULED ${arrivalUpdateCount > 1 ? `${arrivalUpdateCount}x` : ''}`.trim(), bannerColor: '#b45309', badgeBg: '#fef3c7', badgeColor: '#92400e', titlePrefix: 'Arrival Rescheduled: ' };
+    case 'scheduled':
+      return { tag: 'SCHEDULED', bannerColor: '#4338ca', badgeBg: '#e0e7ff', badgeColor: '#3730a3', titlePrefix: 'Arrival Confirmed: ' };
+    case 'partner_assigned':
+      return { tag: 'PARTNER UPDATED', bannerColor: '#0f766e', badgeBg: '#ccfbf1', badgeColor: '#115e59', titlePrefix: 'Partner Updated: ' };
+    case 'status_update':
+      return { tag: `STATUS: ${String(status || '').toUpperCase()}`, bannerColor: '#1d4ed8', badgeBg: '#dbeafe', badgeColor: '#1e40af', titlePrefix: `Status Updated (${status}): ` };
+    default:
+      return { tag: 'NEW BOOKING', bannerColor: null, badgeBg: '#fef3c7', badgeColor: '#92400e', titlePrefix: 'New Booking: ' };
+  }
+}
+
+function buildBookingEmailContent(booking = {}, { isResend = false, audience = 'admin', eventType = 'new_booking', previousStatus = '' } = {}) {
   const isCustomer = audience === 'customer';
   const bookingId = booking.bookingId || booking.id || 'N/A';
   const isScrap = Boolean(
@@ -105,7 +308,8 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
   const serviceTypeLabel = isScrap ? 'Scrap & Recycling' : 'Other Service';
   const serviceName = booking.serviceName || booking.serviceCategory || 'Service Booking';
   const subService = booking.subService || booking.subCategory || '';
-  const status = booking.status || 'pending';
+  const status = normalizeStatusKey(booking.status);
+  const prevStatusNorm = previousStatus ? normalizeStatusKey(previousStatus) : '';
   const customerName = booking.customerName || 'Customer';
   const customerPhone = booking.customerPhone || booking.phone || '—';
   const customerEmail = booking.customerEmail || booking.email || '—';
@@ -118,50 +322,72 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
   const mapsUrl = hasCoords ? `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}` : '';
 
   const amount = booking.paidAmount ?? booking.amount ?? booking.predictedPrice ?? booking.predicted_price ?? 0;
-  const paymentMethod = booking.paymentMethod || 'Pay at Service';
+  const paymentMethod = booking.paymentMethod || (booking.paymentId || booking.razorpayPaymentId ? 'Razorpay / Online' : 'Cash / Pay at Service');
   const paymentStatus = booking.paymentStatus || (booking.isPaid ? 'paid' : 'pending');
   const couponCode = booking.couponCode || '';
-  const partnerId = !booking.partnerId || String(booking.partnerId).toUpperCase() === 'UNASSIGNED' ? 'UNASSIGNED' : booking.partnerId;
+  const partnerId = normalizePartnerKey(booking.partnerId ?? booking.partner_id);
+  const partnerName = booking.assignedPartnerName || booking.partnerName || '';
+  const partnerPhone = booking.assignedPartnerPhone || booking.partnerPhone || '';
   const partnerLabel = partnerId === 'UNASSIGNED'
-    ? 'To be assigned shortly'
-    : `${booking.assignedPartnerName || booking.partnerName || partnerId}${booking.assignedPartnerPhone || booking.partnerPhone ? ` (${booking.assignedPartnerPhone || booking.partnerPhone})` : ''}`;
+    ? (isCustomer ? 'To be assigned shortly' : 'Unassigned')
+    : `${partnerName || partnerId}${partnerPhone ? ` (${partnerPhone})` : ''}`;
 
-  const date = booking.date || booking.preferredDate || booking.preferred_date || '—';
-  const time = booking.scheduledArrivalTime || booking.time || booking.preferredTimeSlot || booking.preferred_time_slot || '—';
+  const slotText = resolveBookingSlotText(booking);
   const materials = toListText(booking.selected_materials ?? booking.selectedMaterials ?? booking.addons);
   const estimatedWeight = booking.estimatedWeightLabel || booking.estimated_weight || booking.estimatedWeight || '';
+  const actualWeight = booking.totalWeightKg ?? booking.total_weight_kg ?? booking.actualWeight ?? booking.actual_weight ?? '';
+  const grossAmount = booking.grossAmount ?? booking.gross_amount ?? null;
   const instructions = booking.instructions || booking.notes || '';
   const servicePin = booking.servicePin || booking.otp || '';
   const greenClub = booking.greenClubDonation ?? booking.green_club_donation;
+  const arrivalUpdateCount = Number(booking.arrivalUpdateCount ?? booking.arrival_update_count ?? 0) || 0;
+  const reason = booking.rejectionReason || booking.rejection_reason || booking.cancellationReason || booking.cancellation_reason || booking.statusReason || booking.status_reason || '';
   const createdAt = formatIst(booking.createdAt || booking.updatedAt || new Date().toISOString());
+  const updatedAt = formatIst(booking.updatedAt || booking.completedAt || '');
+  const completedAt = booking.completedAt || booking.jobCompletedAt ? formatIst(booking.completedAt || booking.jobCompletedAt) : '';
 
   const adminBaseUrl = (process.env.ADMIN_PANEL_URL || '').replace(/\/+$/, '');
   const adminLink = !isCustomer && adminBaseUrl
     ? `${adminBaseUrl}/dashboard/bookings?bookingId=${encodeURIComponent(bookingId)}`
     : '';
 
-  const subjectPrefix = isResend ? '[Resend] ' : '';
+  const pres = getEventPresentation(eventType, status, arrivalUpdateCount);
+  const headerColor = pres.bannerColor || (isScrap ? '#047857' : '#5b21b6');
+  const resendTag = isResend ? '[Resend] ' : '';
+
   const subject = isCustomer
-    ? `${subjectPrefix}BlinKlean Booking Confirmation: ${bookingId} (${serviceName})`
-    : `${subjectPrefix}New ${serviceTypeLabel} Booking: ${bookingId} — ${customerName} (${serviceName})`;
+    ? `${resendTag}BlinKlean Booking Confirmation: ${bookingId} (${serviceName})`
+    : eventType === 'new_booking'
+    ? `${resendTag}New ${serviceTypeLabel} Booking: ${bookingId} — ${customerName} (${serviceName})`
+    : `${resendTag}[${pres.tag}] ${serviceTypeLabel}: ${bookingId} — ${customerName} (${serviceName})`;
 
   const heading = isCustomer
     ? `Booking Confirmed: ${bookingId}`
-    : `${isResend ? 'Booking Copy: ' : 'New Booking: '}${bookingId}`;
+    : `${isResend && eventType === 'new_booking' ? 'Booking Copy: ' : pres.titlePrefix}${bookingId}`;
 
   const eyebrow = isCustomer
     ? `BlinKlean Booking Confirmation • ${serviceTypeLabel}`
-    : `BlinKlean Admin Notification • ${serviceTypeLabel}`;
+    : `BlinKlean Admin Notification • ${pres.tag} • ${serviceTypeLabel}`;
+
+  const statusText = prevStatusNorm && prevStatusNorm !== status
+    ? `${prevStatusNorm} → ${status}`
+    : status;
+
+  const scrapItems = Array.isArray(booking.items) ? booking.items : [];
 
   const textLines = [
     eyebrow,
     `========================================`,
     ...(isCustomer ? [`Hi ${customerName},`, `Thank you for booking with BlinKlean! Here are your booking details:`, ``] : []),
+    ...(reason ? [`Reason: ${reason}`, ``] : []),
     `Booking ID: ${bookingId}`,
     `Service: ${serviceName}${subService ? ` — ${subService}` : ''}`,
     `Type: ${serviceTypeLabel}`,
-    `Status: ${status}`,
+    `Status: ${statusText}`,
     `Booked At: ${createdAt}`,
+    ...(eventType !== 'new_booking' && updatedAt !== '—' ? [`Updated At: ${updatedAt}`] : []),
+    ...(completedAt ? [`Completed At: ${completedAt}`] : []),
+    ...(booking.updatedBy ? [`Updated By: ${booking.updatedBy}`] : []),
     ``,
     `Customer Details`,
     `----------------`,
@@ -174,10 +400,12 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
     ``,
     `Schedule & Service Details`,
     `--------------------------`,
-    `Date / Slot: ${date} • ${time}`,
+    `Date / Slot: ${slotText}`,
     ...(servicePin ? [`Service PIN: ${servicePin}`] : []),
     ...(materials ? [`Materials / Add-ons: ${materials}`] : []),
-    ...(estimatedWeight ? [`Estimated Weight: ${estimatedWeight}`] : []),
+    ...(estimatedWeight !== '' ? [`Estimated Weight: ${String(estimatedWeight).toLowerCase().includes('kg') ? estimatedWeight : `${estimatedWeight} kg`}`] : []),
+    ...(actualWeight !== '' ? [`Actual Weight: ${actualWeight} kg`] : []),
+    ...(grossAmount !== null && grossAmount !== undefined && grossAmount !== '' ? [`Gross Scrap Payout: ${formatInr(grossAmount)}`] : []),
     ...(instructions ? [`Instructions: ${instructions}`] : []),
     ...(greenClub ? [`Green Club Donation: ${typeof greenClub === 'boolean' ? 'Yes (doorstep voluntary donation)' : String(greenClub)}`] : []),
     ``,
@@ -186,7 +414,7 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
     `Amount / Estimate: ${formatInr(amount)}`,
     `Payment: ${paymentMethod} (${paymentStatus})`,
     ...(couponCode ? [`Coupon: ${couponCode}`] : []),
-    `Partner: ${partnerId === 'UNASSIGNED' && !isCustomer ? 'Unassigned' : partnerLabel}`,
+    `Partner: ${partnerLabel}`,
     ...(adminLink ? [``, `Open in Admin Panel: ${adminLink}`] : []),
   ];
 
@@ -196,13 +424,33 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
       <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;font-size:13px;font-weight:600;vertical-align:top;">${value}</td>
     </tr>`;
 
+  const itemsTableHtml = scrapItems.length > 0 ? `
+    <div style="margin-top:16px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#475569;margin-bottom:6px;">Itemized Scrap Weighing</div>
+      <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;font-size:12px;">
+        <tr style="background:#f8fafc;color:#475569;">
+          <th style="padding:6px 10px;text-align:left;border-bottom:1px solid #e2e8f0;">Category</th>
+          <th style="padding:6px 10px;text-align:right;border-bottom:1px solid #e2e8f0;">Weight</th>
+          <th style="padding:6px 10px;text-align:right;border-bottom:1px solid #e2e8f0;">Rate/kg</th>
+          <th style="padding:6px 10px;text-align:right;border-bottom:1px solid #e2e8f0;">Total</th>
+        </tr>
+        ${scrapItems.map((it) => `
+          <tr>
+            <td style="padding:6px 10px;border-bottom:1px solid #f1f5f9;">${escapeHtml(it.category || it.material || it.name || 'Item')}</td>
+            <td style="padding:6px 10px;text-align:right;border-bottom:1px solid #f1f5f9;">${escapeHtml(it.weightKg ?? it.weight_kg ?? 0)} kg</td>
+            <td style="padding:6px 10px;text-align:right;border-bottom:1px solid #f1f5f9;">${escapeHtml(formatInr(it.ratePerKg ?? it.rate_per_kg ?? 0))}</td>
+            <td style="padding:6px 10px;text-align:right;font-weight:700;color:#047857;border-bottom:1px solid #f1f5f9;">${escapeHtml(formatInr(it.totalAmount ?? it.total_amount ?? 0))}</td>
+          </tr>`).join('')}
+      </table>
+    </div>` : '';
+
   const html = `
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8" /></head>
 <body style="margin:0;padding:0;background:#f1f5f9;font-family:Inter,Arial,sans-serif;">
   <div style="max-width:640px;margin:24px auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 4px 12px rgba(15,23,42,0.06);">
-    <div style="background:${isScrap ? '#047857' : '#5b21b6'};padding:20px 24px;color:#ffffff;">
+    <div style="background:${headerColor};padding:20px 24px;color:#ffffff;">
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.9;">
         ${escapeHtml(eyebrow)}
       </div>
@@ -215,25 +463,35 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
     </div>
 
     <div style="padding:20px 24px;">
+      ${reason ? `
+      <div style="margin-bottom:14px;padding:10px 12px;border-radius:8px;background:${eventType === 'rejected' ? '#fff7ed' : '#fff1f2'};border:1px solid ${eventType === 'rejected' ? '#fed7aa' : '#fecdd3'};color:${eventType === 'rejected' ? '#9a3412' : '#9f1239'};font-size:12px;">
+        <strong>${eventType === 'rejected' ? 'Rejection Reason' : eventType === 'cancelled' ? 'Cancellation Reason' : 'Reason'}:</strong> ${escapeHtml(reason)}
+      </div>` : ''}
       ${isCustomer ? `<p style="margin:0 0 14px;font-size:13px;color:#334155;">Hi <strong>${escapeHtml(customerName)}</strong>, thank you for choosing BlinKlean. Here is your booking summary:</p>` : ''}
       <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
-        ${row('Status', `<span style="display:inline-block;padding:2px 8px;border-radius:6px;background:#fef3c7;color:#92400e;font-size:11px;font-weight:700;">${escapeHtml(status)}</span>`)}
+        ${row('Status', `<span style="display:inline-block;padding:2px 8px;border-radius:6px;background:${pres.badgeBg};color:${pres.badgeColor};font-size:11px;font-weight:700;">${escapeHtml(statusText)}</span>`)}
         ${row('Booked At', escapeHtml(createdAt))}
+        ${eventType !== 'new_booking' && updatedAt !== '—' ? row('Updated At', escapeHtml(`${updatedAt}${booking.updatedBy ? ` (by ${booking.updatedBy})` : ''}`)) : ''}
+        ${completedAt ? row('Completed At', escapeHtml(completedAt)) : ''}
         ${row('Customer Name', escapeHtml(customerName))}
         ${row('Customer Phone', customerPhone !== '—' ? `<a href="tel:${escapeHtml(customerPhone)}" style="color:#4f46e5;text-decoration:none;">${escapeHtml(customerPhone)}</a>` : '—')}
         ${row('Customer Email', escapeHtml(customerEmail))}
         ${row('City / Pincode', escapeHtml([customerCity, pincode].filter(Boolean).join(' - ') || '—'))}
         ${row('Address', `${escapeHtml(address)}${mapsUrl && !isCustomer ? `<br /><a href="${escapeHtml(mapsUrl)}" style="color:#4f46e5;font-size:12px;">Open in Google Maps</a>` : ''}`)}
-        ${row('Preferred / Arrival Slot', escapeHtml(`${date} • ${time}`))}
+        ${row('Preferred / Arrival Slot', escapeHtml(slotText))}
         ${servicePin ? row('Service PIN', `<code style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-weight:700;">${escapeHtml(servicePin)}</code>`) : ''}
         ${materials ? row(isScrap ? 'Selected Materials' : 'Add-ons / Materials', escapeHtml(materials)) : ''}
-        ${estimatedWeight ? row('Estimated Weight', escapeHtml(estimatedWeight)) : ''}
+        ${estimatedWeight !== '' ? row('Estimated Weight', escapeHtml(String(estimatedWeight).toLowerCase().includes('kg') ? String(estimatedWeight) : `${estimatedWeight} kg`)) : ''}
+        ${actualWeight !== '' ? row('Actual Weight', escapeHtml(`${actualWeight} kg`)) : ''}
+        ${grossAmount !== null && grossAmount !== undefined && grossAmount !== '' ? row('Gross Scrap Payout', `<span style="color:#047857;font-weight:800;">${escapeHtml(formatInr(grossAmount))}</span>`) : ''}
         ${instructions ? row('Instructions', escapeHtml(instructions)) : ''}
         ${greenClub ? row('Green Club Donation', escapeHtml(typeof greenClub === 'boolean' ? 'Opted in (voluntary doorstep donation)' : String(greenClub))) : ''}
         ${row(isScrap ? 'Predicted / Amount' : 'Amount', `<span style="color:#047857;font-size:15px;font-weight:800;">${escapeHtml(formatInr(amount))}</span>`)}
         ${row('Payment', escapeHtml(`${paymentMethod} (${paymentStatus})${couponCode ? ` • Coupon: ${couponCode}` : ''}`))}
-        ${row('Assigned Partner', escapeHtml(partnerId === 'UNASSIGNED' && !isCustomer ? 'Unassigned' : partnerLabel))}
+        ${row('Assigned Partner', escapeHtml(partnerLabel))}
       </table>
+
+      ${itemsTableHtml}
 
       ${adminLink ? `
       <div style="margin-top:20px;text-align:center;">
@@ -253,7 +511,15 @@ function buildBookingEmailContent(booking = {}, { isResend = false, audience = '
   return { subject, html, text: textLines.join('\n') };
 }
 
-async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = false, recipientsOverride } = {}) {
+/**
+ * Send a booking email (new booking OR booking update) to the admin recipients strictly
+ * (default: jeevith@blinklean.com, sunil@blinklean.com), individually per recipient so
+ * one failure never blocks the other. Deduplicated per (bookingId, signature).
+ */
+async function sendBookingAdminEmail(
+  booking,
+  { force = false, bypassCooldown = false, recipientsOverride, eventType = 'new_booking', previousStatus = '', signature } = {}
+) {
   const bookingId = booking?.bookingId || booking?.id;
   if (!bookingId) {
     return { sent: false, skipped: true, reason: 'Missing bookingId' };
@@ -263,39 +529,47 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
     ? recipientsOverride
     : getAdminNotificationRecipients();
   const sender = getSenderEmail();
+  const targetSignature = signature || computeBookingUpdateSignature(booking);
+  const isNewEventSignature = booking.adminEmailSignature !== targetSignature;
+  const flightKey = `${bookingId}:${targetSignature}`;
 
-  const alreadySentTo = (!force && Array.isArray(booking.adminEmailSentTo))
-    ? booking.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
-    : [];
+  // Reuse prior per-recipient success list only when retrying the exact same state signature
+  const priorSentForSameSig =
+    !force && !isNewEventSignature && Array.isArray(booking.adminEmailSentTo)
+      ? booking.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
+      : [];
+
   const pendingRecipients = force
     ? allRecipients
-    : allRecipients.filter((e) => !alreadySentTo.includes(String(e).trim().toLowerCase()));
+    : allRecipients.filter((e) => !priorSentForSameSig.includes(String(e).trim().toLowerCase()));
 
-  if (!force && (pendingRecipients.length === 0 || inFlightBookingIds.has(bookingId))) {
+  if (!force && (pendingRecipients.length === 0 || inFlightBookingKeys.has(flightKey))) {
     return { sent: false, skipped: true, reason: 'Already sent to all recipients or in progress' };
   }
 
   const nowIso = new Date().toISOString();
-  inFlightBookingIds.add(bookingId);
+  inFlightBookingKeys.add(flightKey);
 
   try {
-    // Atomically claim the booking in DynamoDB to prevent duplicate emails across concurrent Lambda invocations
+    // Atomically claim (bookingId, signature) in DynamoDB to prevent duplicates across concurrent Lambdas
     if (!force && !bypassCooldown) {
       const staleRetryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
       try {
         await dynamoDB.send(new UpdateCommand({
           TableName: 'bookings',
           Key: { bookingId },
-          UpdateExpression: 'SET adminEmailStatus = :sending, adminEmailAttemptedAt = :now',
+          UpdateExpression: 'SET adminEmailStatus = :sending, adminEmailSignature = :sig, adminEmailAttemptedAt = :now' + (isNewEventSignature ? ', adminEmailSentTo = :emptyList' : ''),
           ConditionExpression:
-            'attribute_not_exists(adminEmailStatus) OR ((adminEmailStatus = :failed OR adminEmailStatus = :partial) AND adminEmailAttemptedAt < :stale) OR (adminEmailStatus <> :sending AND adminEmailStatus <> :failed AND adminEmailStatus <> :partial AND adminEmailStatus <> :sent)',
+            'attribute_not_exists(adminEmailSignature) OR adminEmailSignature <> :sig OR ((adminEmailStatus = :failed OR adminEmailStatus = :partial) AND adminEmailAttemptedAt < :stale) OR (adminEmailStatus <> :sending AND adminEmailStatus <> :failed AND adminEmailStatus <> :partial AND adminEmailStatus <> :sent)',
           ExpressionAttributeValues: {
             ':sending': 'sending',
             ':failed': 'failed',
             ':partial': 'partial',
             ':sent': 'sent',
+            ':sig': targetSignature,
             ':now': nowIso,
             ':stale': staleRetryBefore,
+            ...(isNewEventSignature ? { ':emptyList': [] } : {}),
           },
         }));
       } catch (condErr) {
@@ -306,17 +580,26 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
       }
     }
 
-    const { subject, html, text } = buildBookingEmailContent(booking, {
-      isResend: force && alreadySentTo.length > 0,
+    const enrichedBooking = await enrichBookingForEmail(booking);
+    const { subject, html, text } = buildBookingEmailContent(enrichedBooking, {
+      isResend: force && eventType === 'new_booking' && Boolean(booking.adminEmailSentAt),
       audience: 'admin',
+      eventType,
+      previousStatus,
     });
 
-    // Send individually per admin email so one unverified address in SES sandbox never blocks the other
+    const replyTo = isValidEmail(enrichedBooking.customerEmail)
+      ? [String(enrichedBooking.customerEmail).trim()]
+      : undefined;
+
+    // Send individually per admin email so one unverified/bouncing address never blocks the other
     const settled = await Promise.allSettled(
       pendingRecipients.map(async (recipient) => {
         const sesRes = await sesClient.send(new SendEmailCommand({
           Source: sender,
           Destination: { ToAddresses: [recipient] },
+          ...(replyTo ? { ReplyToAddresses: replyTo } : {}),
+          ...(process.env.SES_CONFIGURATION_SET ? { ConfigurationSetName: process.env.SES_CONFIGURATION_SET } : {}),
           Message: {
             Subject: { Data: subject, Charset: 'UTF-8' },
             Body: {
@@ -343,7 +626,7 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
       }
     }
 
-    const mergedSentTo = Array.from(new Set([...alreadySentTo, ...newlySent]));
+    const mergedSentTo = Array.from(new Set([...priorSentForSameSig, ...newlySent]));
     const allDelivered = allRecipients.every((e) => mergedSentTo.includes(String(e).trim().toLowerCase()));
     const status = allDelivered ? 'sent' : mergedSentTo.length > 0 ? 'partial' : 'failed';
     const tsIso = new Date().toISOString();
@@ -352,25 +635,32 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
       await dynamoDB.send(new UpdateCommand({
         TableName: 'bookings',
         Key: { bookingId },
-        UpdateExpression: 'SET adminEmailSentAt = :sentAt, adminEmailSentTo = :sentTo, adminEmailStatus = :status, adminEmailMessageId = :msgId REMOVE adminEmailError, adminEmailFailedTo',
+        UpdateExpression:
+          'SET adminEmailSentAt = :sentAt, adminEmailSentTo = :sentTo, adminEmailStatus = :status, adminEmailSignature = :sig, adminEmailLastEvent = :ev, adminEmailMessageId = :msgId REMOVE adminEmailError, adminEmailFailedTo',
         ExpressionAttributeValues: {
           ':sentAt': tsIso,
           ':sentTo': mergedSentTo,
           ':status': 'sent',
+          ':sig': targetSignature,
+          ':ev': eventType,
           ':msgId': messageIds.join(','),
         },
       }));
-      console.log(`[AdminEmail/SES] Sent booking ${bookingId} to ${mergedSentTo.join(', ')}`);
-      return { sent: true, status: 'sent', bookingId, recipients: mergedSentTo, sender, messageId: messageIds.join(','), sentAt: tsIso };
+      console.log(`[AdminEmail/SES] Sent ${eventType} for booking ${bookingId} to ${mergedSentTo.join(', ')}`);
+      return { sent: true, status: 'sent', eventType, bookingId, recipients: mergedSentTo, sender, messageId: messageIds.join(','), sentAt: tsIso };
     }
 
     const errorSummary = failedTo.map((f) => `${f.email}: ${f.error}`).join(' | ');
     await dynamoDB.send(new UpdateCommand({
       TableName: 'bookings',
       Key: { bookingId },
-      UpdateExpression: 'SET adminEmailStatus = :status, adminEmailSentTo = :sentTo, adminEmailFailedTo = :failedTo, adminEmailError = :err, adminEmailAttemptedAt = :now' + (mergedSentTo.length > 0 ? ', adminEmailSentAt = :sentAt' : ''),
+      UpdateExpression:
+        'SET adminEmailStatus = :status, adminEmailSignature = :sig, adminEmailLastEvent = :ev, adminEmailSentTo = :sentTo, adminEmailFailedTo = :failedTo, adminEmailError = :err, adminEmailAttemptedAt = :now' +
+        (mergedSentTo.length > 0 ? ', adminEmailSentAt = :sentAt' : ''),
       ExpressionAttributeValues: {
         ':status': status,
+        ':sig': targetSignature,
+        ':ev': eventType,
         ':sentTo': mergedSentTo,
         ':failedTo': failedTo,
         ':err': errorSummary.slice(0, 500),
@@ -380,24 +670,25 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
     }));
 
     if (newlySent.length > 0) {
-      console.log(`[AdminEmail/SES] Partially sent booking ${bookingId} to ${newlySent.join(', ')}; failed: ${errorSummary}`);
-      return { sent: true, partial: true, status, bookingId, recipients: newlySent, failedTo, sender, messageId: messageIds.join(','), sentAt: tsIso, error: errorSummary };
+      console.log(`[AdminEmail/SES] Partially sent ${eventType} for booking ${bookingId} to ${newlySent.join(', ')}; failed: ${errorSummary}`);
+      return { sent: true, partial: true, status, eventType, bookingId, recipients: newlySent, failedTo, sender, messageId: messageIds.join(','), sentAt: tsIso, error: errorSummary };
     }
 
-    console.warn(`[AdminEmail/SES] Failed sending booking ${bookingId}:`, errorSummary);
+    console.warn(`[AdminEmail/SES] Failed sending ${eventType} for booking ${bookingId}:`, errorSummary);
     if (force) {
       throw new Error(errorSummary);
     }
-    return { sent: false, status: 'failed', bookingId, failedTo, error: errorSummary };
+    return { sent: false, status: 'failed', eventType, bookingId, failedTo, error: errorSummary };
   } catch (err) {
-    console.warn(`[AdminEmail/SES] Failed sending booking ${bookingId}:`, err.message);
+    console.warn(`[AdminEmail/SES] Failed sending ${eventType} for booking ${bookingId}:`, err.message);
     try {
       await dynamoDB.send(new UpdateCommand({
         TableName: 'bookings',
         Key: { bookingId },
-        UpdateExpression: 'SET adminEmailStatus = :failed, adminEmailError = :err, adminEmailAttemptedAt = :now',
+        UpdateExpression: 'SET adminEmailStatus = :failed, adminEmailSignature = :sig, adminEmailError = :err, adminEmailAttemptedAt = :now',
         ExpressionAttributeValues: {
           ':failed': 'failed',
+          ':sig': targetSignature,
           ':err': String(err.message || 'SES send failed').slice(0, 500),
           ':now': new Date().toISOString(),
         },
@@ -410,13 +701,13 @@ async function sendBookingAdminEmail(booking, { force = false, bypassCooldown = 
     }
     return { sent: false, error: err.message };
   } finally {
-    inFlightBookingIds.delete(bookingId);
+    inFlightBookingKeys.delete(flightKey);
   }
 }
 
 /**
  * Send a booking confirmation email directly to the customer's email address via AWS SES
- * and record per-channel status on the booking item.
+ * (invoked manually via Resend Customer Confirmation button — never auto-sent while in SES Sandbox).
  */
 async function sendCustomerBookingConfirmationEmail(booking, { isResend = true } = {}) {
   const bookingId = booking?.bookingId || booking?.orderId || booking?.id;
@@ -430,6 +721,7 @@ async function sendCustomerBookingConfirmationEmail(booking, { isResend = true }
   const { subject, html, text } = buildBookingEmailContent(booking, {
     isResend,
     audience: 'customer',
+    eventType: 'new_booking',
   });
 
   const sesRes = await sesClient.send(new SendEmailCommand({
@@ -473,10 +765,9 @@ async function sendCustomerBookingConfirmationEmail(booking, { isResend = true }
 }
 
 /**
- * Automatically email recent newly created bookings that haven't been emailed to admins yet.
- * Retries previously failed bookings after a 15-minute cooldown so once IAM/SES is fixed
- * recent bookings deliver automatically. Awaited with a tight timeout so AWS Lambda does
- * not freeze the container before SES finishes.
+ * Automatically email recent newly created bookings (or retry partial/failed signatures)
+ * that haven't been delivered to all admin emails yet.
+ * Awaited with a tight timeout so AWS Lambda does not freeze the container before SES finishes.
  */
 async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, maxAgeMinutes, retryFailed = false, awaitCompletion = true } = {}) {
   if (!isAutoEmailEnabled() || !Array.isArray(bookings) || bookings.length === 0) {
@@ -486,26 +777,38 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
   const now = Date.now();
   const maxAgeMs = maxAgeMinutes && maxAgeMinutes > 0 ? maxAgeMinutes * 60 * 1000 : getMaxAgeMs();
   const cutoffMs = now - maxAgeMs;
+  const recipients = getAdminNotificationRecipients();
 
   const candidates = bookings
     .filter((b) => {
       if (!b?.bookingId) return false;
-      if (b.adminEmailStatus === 'sent') return false;
       if (b.adminEmailStatus === 'sending') return false;
-      const recipients = getAdminNotificationRecipients();
-      const sentTo = Array.isArray(b.adminEmailSentTo)
-        ? b.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
-        : [];
-      const missingRecipients = recipients.filter((e) => !sentTo.includes(e));
-      if (missingRecipients.length === 0) return false;
-      if ((b.adminEmailStatus === 'failed' || b.adminEmailStatus === 'partial') && !retryFailed) {
-        const lastAttempt = parseTsMs(b.adminEmailAttemptedAt);
-        if (lastAttempt && now - lastAttempt < FAILED_RETRY_COOLDOWN_MS) {
-          return false;
+
+      // Do not re-email legacy bookings that were already sent before signature tracking was introduced
+      if (b.adminEmailStatus === 'sent' && !b.adminEmailSignature) return false;
+
+      const currentSig = computeBookingUpdateSignature(b);
+      const sigMatches = !b.adminEmailSignature || b.adminEmailSignature === currentSig;
+
+      if (sigMatches && b.adminEmailStatus === 'sent') return false;
+
+      if (sigMatches) {
+        const sentTo = Array.isArray(b.adminEmailSentTo)
+          ? b.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
+          : [];
+        const missingRecipients = recipients.filter((e) => !sentTo.includes(e));
+        if (missingRecipients.length === 0) return false;
+
+        if ((b.adminEmailStatus === 'failed' || b.adminEmailStatus === 'partial') && !retryFailed) {
+          const lastAttempt = parseTsMs(b.adminEmailAttemptedAt);
+          if (lastAttempt && now - lastAttempt < FAILED_RETRY_COOLDOWN_MS) {
+            return false;
+          }
         }
       }
-      const createdMs = parseTsMs(b.createdAt || b.updatedAt);
-      if (!createdMs || createdMs < cutoffMs) return false;
+
+      const relevantMs = parseTsMs(sigMatches ? (b.createdAt || b.updatedAt) : (b.updatedAt || b.createdAt));
+      if (!relevantMs || relevantMs < cutoffMs) return false;
       return true;
     })
     .slice(0, maxCount);
@@ -515,12 +818,16 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
   }
 
   const work = Promise.allSettled(
-    candidates.map((booking) =>
-      sendBookingAdminEmail(booking, {
+    candidates.map((booking) => {
+      const currentSig = computeBookingUpdateSignature(booking);
+      const isUpdate = Boolean(booking.adminEmailSentAt && booking.adminEmailSignature && booking.adminEmailSignature !== currentSig);
+      return sendBookingAdminEmail(booking, {
         force: false,
         bypassCooldown: retryFailed,
-      })
-    )
+        eventType: isUpdate ? classifyBookingUpdateEvent({}, booking) : 'new_booking',
+        signature: currentSig,
+      });
+    })
   ).then((settled) => {
     const results = settled.map((item, idx) =>
       item.status === 'fulfilled'
@@ -551,6 +858,9 @@ module.exports = {
   getSenderEmail,
   isAutoEmailEnabled,
   isValidEmail,
+  computeBookingUpdateSignature,
+  classifyBookingUpdateEvent,
+  enrichBookingForEmail,
   buildBookingEmailContent,
   sendBookingAdminEmail,
   sendCustomerBookingConfirmationEmail,

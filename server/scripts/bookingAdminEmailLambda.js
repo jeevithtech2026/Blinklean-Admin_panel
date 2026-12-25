@@ -1,9 +1,10 @@
 /**
- * Optional standalone AWS Lambda handler for DynamoDB Streams (INSERT on `bookings`).
+ * DynamoDB Stream handler for `bookings` table (`NEW_AND_OLD_IMAGES`).
  *
- * Wiring this to the DynamoDB Stream of the `bookings` table guarantees every new
- * booking created by the Customer App emails jeevith@blinklean.com & sunil@blinklean.com
- * instantly (even when no Admin Panel browser tab is open).
+ * Fires instantaneously (<1s) on:
+ *  - INSERT: sends a "New Booking" email to jeevith@blinklean.com & sunil@blinklean.com
+ *  - MODIFY: sends a status/partner/schedule/completion/cancellation/rejection update email
+ *            whenever a meaningful booking field changes (never on GPS pings or adminEmail* writes).
  *
  * Env vars:
  *   AWS_REGION               (default: ap-south-1)
@@ -12,7 +13,11 @@
  *   ADMIN_PANEL_URL          (optional, e.g. https://admin.blinklean.com)
  */
 const { unmarshall } = require('@aws-sdk/util-dynamodb');
-const { sendBookingAdminEmail } = require('../utils/emailService');
+const {
+  computeBookingUpdateSignature,
+  classifyBookingUpdateEvent,
+  sendBookingAdminEmail,
+} = require('../utils/emailService');
 
 function hasBookingIdentity(booking) {
   return Boolean(
@@ -27,29 +32,82 @@ exports.handler = async (event) => {
   const results = [];
 
   for (const record of records) {
-    // Handle INSERT and also MODIFY (in case a booking is inserted minimal then enriched);
-    // sendBookingAdminEmail atomically deduplicates per recipient in DynamoDB so duplicates never send.
     if (record.eventName !== 'INSERT' && record.eventName !== 'MODIFY') continue;
     const newImage = record.dynamodb?.NewImage;
     if (!newImage) continue;
 
-    const booking = unmarshall(newImage);
-    if (!hasBookingIdentity(booking)) continue;
+    const newBooking = unmarshall(newImage);
+    if (!hasBookingIdentity(newBooking)) continue;
 
-    // Skip already-sent, sending, partial, or failed records to avoid self-triggering MODIFY loops
-    // (EventBridge / retry handles failed & partial retries cleanly after cooldown).
-    if (['sent', 'sending', 'partial', 'failed'].includes(booking.adminEmailStatus)) continue;
+    const newSig = computeBookingUpdateSignature(newBooking);
 
-    // On MODIFY, only react when a previously empty/skeleton record gained booking identity
-    if (record.eventName === 'MODIFY') {
-      const oldImage = record.dynamodb?.OldImage ? unmarshall(record.dynamodb.OldImage) : null;
-      if (oldImage && hasBookingIdentity(oldImage)) {
+    if (record.eventName === 'INSERT') {
+      if (newBooking.adminEmailSignature === newSig && ['sent', 'sending', 'partial', 'failed'].includes(newBooking.adminEmailStatus)) {
+        continue;
+      }
+      const result = await sendBookingAdminEmail(newBooking, {
+        force: false,
+        eventType: 'new_booking',
+        signature: newSig,
+      });
+      results.push({ bookingId: newBooking.bookingId || newBooking.id, eventName: 'INSERT', eventType: 'new_booking', ...result });
+      continue;
+    }
+
+    // MODIFY event
+    const hasOldImage = Boolean(record.dynamodb?.OldImage);
+    const oldImage = hasOldImage ? unmarshall(record.dynamodb.OldImage) : null;
+
+    // Guard if stream view type is NEW_IMAGE (no OldImage provided): avoid duplicate emails on already-sent rows
+    if (!hasOldImage) {
+      if (newBooking.adminEmailStatus === 'sent' && (!newBooking.adminEmailSignature || newBooking.adminEmailSignature === newSig)) {
+        continue;
+      }
+      if (newBooking.adminEmailSignature === newSig && ['sending', 'partial', 'failed'].includes(newBooking.adminEmailStatus)) {
         continue;
       }
     }
 
-    const result = await sendBookingAdminEmail(booking, { force: false });
-    results.push({ bookingId: booking.bookingId || booking.id, eventName: record.eventName, ...result });
+    // Previously empty/skeleton row gained real booking identity -> treat as new booking
+    if (hasOldImage && !hasBookingIdentity(oldImage)) {
+      if (newBooking.adminEmailSignature === newSig && ['sent', 'sending', 'partial', 'failed'].includes(newBooking.adminEmailStatus)) {
+        continue;
+      }
+      const result = await sendBookingAdminEmail(newBooking, {
+        force: false,
+        eventType: 'new_booking',
+        signature: newSig,
+      });
+      results.push({ bookingId: newBooking.bookingId || newBooking.id, eventName: 'MODIFY', eventType: 'new_booking', ...result });
+      continue;
+    }
+
+    // Ignore self-writes (adminEmail*/customerEmail*), live GPS pings, and updatedAt-only bumps
+    if (hasOldImage) {
+      const oldSig = computeBookingUpdateSignature(oldImage);
+      if (oldSig === newSig) {
+        continue;
+      }
+    }
+
+    // Ignore if this exact new signature was already claimed or sent
+    if (newBooking.adminEmailSignature === newSig && ['sent', 'sending', 'partial', 'failed'].includes(newBooking.adminEmailStatus)) {
+      continue;
+    }
+
+    const eventType = hasOldImage ? classifyBookingUpdateEvent(oldImage, newBooking) : 'status_update';
+    const result = await sendBookingAdminEmail(newBooking, {
+      force: false,
+      eventType,
+      previousStatus: oldImage?.status || '',
+      signature: newSig,
+    });
+    results.push({
+      bookingId: newBooking.bookingId || newBooking.id,
+      eventName: 'MODIFY',
+      eventType,
+      ...result,
+    });
   }
 
   return { statusCode: 200, processed: results.length, results };
