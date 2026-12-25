@@ -859,6 +859,9 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
 function buildUnmatchedPaymentAlertEmail(payment = {}) {
   const paymentId = payment.id || 'UNKNOWN';
   const orderId = payment.orderId || payment.order_id || '—';
+  const bookingId = payment.bookingId || payment.notes?.bookingId || payment.notes?.booking_id || '';
+  const serviceId = payment.serviceId || payment.notes?.serviceId || payment.notes?.service_id || '';
+  const customerName = payment.customerName || payment.notes?.customerName || payment.notes?.customer_name || '';
   const amount = payment.amount !== undefined ? payment.amount : 0;
   const capturedAt = formatIst(payment.createdAt || new Date().toISOString());
   const method = [payment.method, payment.vpa, payment.bank, payment.wallet].filter(Boolean).join(' • ') || 'Online';
@@ -868,7 +871,7 @@ function buildUnmatchedPaymentAlertEmail(payment = {}) {
   const adminBaseUrl = (process.env.ADMIN_PANEL_URL || '').replace(/\/+$/, '');
   const financialsLink = adminBaseUrl ? `${adminBaseUrl}/dashboard/financials` : '';
 
-  const subject = `[ACTION NEEDED] Paid Razorpay Order Missing Booking: ${paymentId} (${formatInr(amount)})`;
+  const subject = `[ACTION NEEDED] Paid Razorpay Order Missing Booking: ${bookingId || paymentId} (${formatInr(amount)})`;
 
   const textLines = [
     `ACTION NEEDED: Captured Razorpay Payment With No Booking in DynamoDB`,
@@ -878,6 +881,9 @@ function buildUnmatchedPaymentAlertEmail(payment = {}) {
     ``,
     `Payment ID: ${paymentId}`,
     `Order ID: ${orderId}`,
+    ...(bookingId ? [`Booking ID: ${bookingId}`] : []),
+    ...(serviceId ? [`Service: ${serviceId}`] : []),
+    ...(customerName ? [`Customer Name: ${customerName}`] : []),
     `Amount Captured: ${formatInr(amount)}`,
     `Captured At: ${capturedAt}`,
     `Method: ${method}`,
@@ -917,6 +923,9 @@ function buildUnmatchedPaymentAlertEmail(payment = {}) {
       <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
         ${row('Payment ID', `<code>${escapeHtml(paymentId)}</code>`)}
         ${row('Order ID', `<code>${escapeHtml(orderId)}</code>`)}
+        ${bookingId ? row('Booking ID (from notes)', `<code>${escapeHtml(bookingId)}</code>`) : ''}
+        ${serviceId ? row('Service', escapeHtml(serviceId)) : ''}
+        ${customerName ? row('Customer Name', escapeHtml(customerName)) : ''}
         ${row('Amount Captured', `<span style="color:#be123c;font-size:15px;font-weight:800;">${escapeHtml(formatInr(amount))}</span>`)}
         ${row('Captured At', escapeHtml(capturedAt))}
         ${row('Method', escapeHtml(method))}
@@ -1084,12 +1093,15 @@ async function dispatchUnmatchedRazorpayPaymentAlerts(
   lastUnmatchedPaymentCheckMs = now;
 
   const matchedIds = new Set();
+  const matchedBookingIds = new Set();
   const sentinelByPaymentId = new Map();
   for (const b of rawBookings) {
     if (b?.recordType === 'UNMATCHED_PAYMENT_ALERT' && b.matchedPaymentId) {
       sentinelByPaymentId.set(b.matchedPaymentId, b);
       continue;
     }
+    if (b?.bookingId) matchedBookingIds.add(String(b.bookingId).trim());
+    if (b?.id) matchedBookingIds.add(String(b.id).trim());
     if (b?.paymentId) matchedIds.add(String(b.paymentId).trim());
     if (b?.razorpayPaymentId) matchedIds.add(String(b.razorpayPaymentId).trim());
     if (b?.razorpayOrderId) matchedIds.add(String(b.razorpayOrderId).trim());
@@ -1103,7 +1115,14 @@ async function dispatchUnmatchedRazorpayPaymentAlerts(
       if (!capMs) return false;
       const ageMs = now - capMs;
       if (ageMs < UNMATCHED_PAYMENT_MIN_AGE_MS || ageMs > maxAgeMs) return false;
-      if (matchedIds.has(p.id) || (p.orderId && matchedIds.has(p.orderId))) return false;
+      const noteBookingId = String(p.bookingId || p.notes?.bookingId || p.notes?.booking_id || '').trim();
+      if (
+        matchedIds.has(p.id) ||
+        (p.orderId && matchedIds.has(p.orderId)) ||
+        (noteBookingId && matchedBookingIds.has(noteBookingId))
+      ) {
+        return false;
+      }
       const sentinel = sentinelByPaymentId.get(p.id);
       if (sentinel?.adminEmailStatus === 'sent' || sentinel?.adminEmailStatus === 'sending') return false;
       if ((sentinel?.adminEmailStatus === 'failed' || sentinel?.adminEmailStatus === 'partial') && !forceCheck) {

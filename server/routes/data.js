@@ -1301,19 +1301,26 @@ router.post('/bookings/send-pending-admin-emails', async (req, res) => {
       try {
         const rzp = await fetchAllRecentRazorpayPayments({ bypassCache: forceRazorpayCheck, maxPages: 1 });
         if (rzp?.connected && Array.isArray(rzp.payments)) {
-          const normalizedPayments = rzp.payments.map((p) => ({
-            id: p.id,
-            orderId: p.order_id || '',
-            amount: Number(p.amount || 0) / 100,
-            status: p.status,
-            method: p.method || '',
-            vpa: p.vpa || '',
-            bank: p.bank || '',
-            wallet: p.wallet || '',
-            email: p.email || '',
-            contact: p.contact || '',
-            createdAt: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
-          }));
+          const normalizedPayments = rzp.payments.map((p) => {
+            const notes = p.notes && typeof p.notes === 'object' && !Array.isArray(p.notes) ? p.notes : {};
+            return {
+              id: p.id,
+              orderId: p.order_id || '',
+              amount: Number(p.amount || 0) / 100,
+              status: p.status,
+              method: p.method || '',
+              vpa: p.vpa || '',
+              bank: p.bank || '',
+              wallet: p.wallet || '',
+              email: p.email || notes.customerEmail || notes.customer_email || '',
+              contact: p.contact || notes.customerPhone || notes.customer_phone || '',
+              bookingId: notes.bookingId || notes.booking_id || '',
+              serviceId: notes.serviceId || notes.service_id || '',
+              customerName: notes.customerName || notes.customer_name || '',
+              notes,
+              createdAt: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
+            };
+          });
           razorpayAlerts = await dispatchUnmatchedRazorpayPaymentAlerts(rawBookings, {
             payments: normalizedPayments,
             maxAgeMinutes: unmatchedMaxAgeMinutes,
