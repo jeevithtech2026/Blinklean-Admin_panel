@@ -10,9 +10,12 @@ def deploy_lambda():
 
     include_dirs = ['config', 'middleware', 'routes', 'scripts', 'utils', 'node_modules']
     include_files = ['index.js', 'lambda.js', 'package.json']
+    skip_ext = ('.d.ts', '.d.cts', '.d.mts', '.map', '.md', '.txt')
+    skip_names = {'LICENSE', 'LICENSE.txt', 'CHANGELOG', 'NOTICE'}
+    skip_dirs = {'test', 'tests', '__tests__', 'docs', '.github'}
 
     print('Creating lambda zip...')
-    with zipfile.ZipFile(lambda_zip, 'w', zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(lambda_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for f in include_files:
             full = os.path.join('server', f)
             if os.path.exists(full):
@@ -20,8 +23,11 @@ def deploy_lambda():
         
         for d in include_dirs:
             dir_path = os.path.join('server', d)
-            for root, _, files in os.walk(dir_path):
+            for root, dirs, files in os.walk(dir_path):
+                dirs[:] = [x for x in dirs if x not in skip_dirs]
                 for file in files:
+                    if file.endswith(skip_ext) or file in skip_names:
+                        continue
                     full_path = os.path.join(root, file)
                     rel_path = os.path.relpath(full_path, 'server').replace('\\', '/')
                     z.write(full_path, rel_path)
