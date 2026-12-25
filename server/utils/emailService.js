@@ -8,6 +8,10 @@ const DEFAULT_MAX_AGE_MINUTES = 24 * 60; // Auto-email unsent new bookings creat
 const FAILED_RETRY_COOLDOWN_MS = 15 * 60 * 1000; // Retry failed/partial emails after 15 minutes
 const AUTO_DISPATCH_TIMEOUT_MS = 4500; // Complete inside Lambda lifecycle without slowing GET /bookings
 const inFlightBookingKeys = new Set();
+let lastUnmatchedPaymentCheckMs = 0;
+const UNMATCHED_PAYMENT_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Check Razorpay at most every 5 min on scheduled runs
+const UNMATCHED_PAYMENT_MIN_AGE_MS = 2 * 60 * 1000; // Wait 2 min after capture so normal app bookings finish saving
+const UNMATCHED_PAYMENT_DEFAULT_MAX_AGE_MINUTES = 48 * 60; // Catch missed payments from the last 48 hours
 
 function getAdminNotificationRecipients() {
   const raw = process.env.ADMIN_NOTIFICATION_EMAIL || process.env.ADMIN_NOTIFICATION_EMAILS || '';
@@ -852,6 +856,281 @@ async function dispatchPendingNewBookingEmails(bookings = [], { maxCount = 3, ma
   ]);
 }
 
+function buildUnmatchedPaymentAlertEmail(payment = {}) {
+  const paymentId = payment.id || 'UNKNOWN';
+  const orderId = payment.orderId || payment.order_id || '—';
+  const amount = payment.amount !== undefined ? payment.amount : 0;
+  const capturedAt = formatIst(payment.createdAt || new Date().toISOString());
+  const method = [payment.method, payment.vpa, payment.bank, payment.wallet].filter(Boolean).join(' • ') || 'Online';
+  const email = payment.email || '—';
+  const contact = payment.contact || '—';
+
+  const adminBaseUrl = (process.env.ADMIN_PANEL_URL || '').replace(/\/+$/, '');
+  const financialsLink = adminBaseUrl ? `${adminBaseUrl}/dashboard/financials` : '';
+
+  const subject = `[ACTION NEEDED] Paid Razorpay Order Missing Booking: ${paymentId} (${formatInr(amount)})`;
+
+  const textLines = [
+    `ACTION NEEDED: Captured Razorpay Payment With No Booking in DynamoDB`,
+    `===================================================================`,
+    `A customer payment was captured in Razorpay, but no matching booking row`,
+    `was created in DynamoDB (likely app closed/network drop after payment).`,
+    ``,
+    `Payment ID: ${paymentId}`,
+    `Order ID: ${orderId}`,
+    `Amount Captured: ${formatInr(amount)}`,
+    `Captured At: ${capturedAt}`,
+    `Method: ${method}`,
+    `Customer Email: ${email}`,
+    `Customer Phone: ${contact}`,
+    ``,
+    `Recommended Action:`,
+    `Contact the customer to confirm their service address/slot, or issue a refund`,
+    `from the Razorpay Dashboard.`,
+    ...(financialsLink ? [``, `Open Financials in Admin Panel: ${financialsLink}`] : []),
+  ];
+
+  const row = (label, value) => `
+    <tr>
+      <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;font-size:12px;font-weight:600;width:36%;vertical-align:top;">${escapeHtml(label)}</td>
+      <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;font-size:13px;font-weight:600;vertical-align:top;">${value}</td>
+    </tr>`;
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:0;background:#f1f5f9;font-family:Inter,Arial,sans-serif;">
+  <div style="max-width:640px;margin:24px auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #fecdd3;box-shadow:0 4px 12px rgba(15,23,42,0.06);">
+    <div style="background:#be123c;padding:20px 24px;color:#ffffff;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.92;">
+        BlinKlean Revenue Protection Alert • Missing Booking
+      </div>
+      <h1 style="margin:6px 0 0;font-size:19px;font-weight:800;">
+        Paid Order Missing Booking: ${escapeHtml(formatInr(amount))}
+      </h1>
+      <div style="margin-top:4px;font-size:12px;opacity:0.92;">
+        Razorpay captured this payment, but no DynamoDB booking row was found after 2+ minutes.
+      </div>
+    </div>
+    <div style="padding:20px 24px;">
+      <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+        ${row('Payment ID', `<code>${escapeHtml(paymentId)}</code>`)}
+        ${row('Order ID', `<code>${escapeHtml(orderId)}</code>`)}
+        ${row('Amount Captured', `<span style="color:#be123c;font-size:15px;font-weight:800;">${escapeHtml(formatInr(amount))}</span>`)}
+        ${row('Captured At', escapeHtml(capturedAt))}
+        ${row('Method', escapeHtml(method))}
+        ${row('Customer Email', escapeHtml(email))}
+        ${row('Customer Phone', contact !== '—' ? `<a href="tel:${escapeHtml(contact)}" style="color:#4f46e5;text-decoration:none;">${escapeHtml(contact)}</a>` : '—')}
+      </table>
+      <p style="margin:16px 0 0;font-size:12px;color:#475569;line-height:1.5;">
+        <strong>Next step:</strong> Call or email the customer to confirm their service slot &amp; address, or issue a refund from the Razorpay Dashboard.
+      </p>
+      ${financialsLink ? `
+      <div style="margin-top:18px;text-align:center;">
+        <a href="${escapeHtml(financialsLink)}" style="display:inline-block;padding:10px 20px;background:#be123c;color:#ffffff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:700;">
+          Open Financials in Admin Panel
+        </a>
+      </div>` : ''}
+      <p style="margin:18px 0 0;font-size:11px;color:#94a3b8;text-align:center;">
+        Automated AWS SES alert from BlinKlean Admin Panel.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`.trim();
+
+  return { subject, html, text: textLines.join('\n') };
+}
+
+async function sendUnmatchedPaymentAlertEmail(payment, existingSentinel = null, { force = false } = {}) {
+  const paymentId = payment?.id;
+  if (!paymentId) return { sent: false, skipped: true, reason: 'Missing payment id' };
+
+  const sentinelId = `INTERNAL_RZP_ALERT_${paymentId}`;
+  const allRecipients = getAdminNotificationRecipients();
+  const sender = getSenderEmail();
+  const priorSentTo = (!force && Array.isArray(existingSentinel?.adminEmailSentTo))
+    ? existingSentinel.adminEmailSentTo.map((e) => String(e).trim().toLowerCase())
+    : [];
+  const pendingRecipients = force
+    ? allRecipients
+    : allRecipients.filter((e) => !priorSentTo.includes(e));
+
+  if (!force && (pendingRecipients.length === 0 || existingSentinel?.adminEmailStatus === 'sent')) {
+    return { sent: false, skipped: true, paymentId, reason: 'Already alerted all recipients' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const staleRetryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
+  if (!force) {
+    try {
+      await dynamoDB.send(new UpdateCommand({
+        TableName: 'bookings',
+        Key: { bookingId: sentinelId },
+        UpdateExpression:
+          'SET recordType = :rt, #st = :internal, matchedPaymentId = :pid, alertOrderId = :oid, alertAmountInr = :amt, adminEmailStatus = :sending, adminEmailAttemptedAt = :now',
+        ConditionExpression:
+          'attribute_not_exists(adminEmailStatus) OR ((adminEmailStatus = :failed OR adminEmailStatus = :partial) AND adminEmailAttemptedAt < :stale)',
+        ExpressionAttributeNames: { '#st': 'status' },
+        ExpressionAttributeValues: {
+          ':rt': 'UNMATCHED_PAYMENT_ALERT',
+          ':internal': 'internal_alert',
+          ':pid': paymentId,
+          ':oid': payment.orderId || '',
+          ':amt': Number(payment.amount) || 0,
+          ':sending': 'sending',
+          ':failed': 'failed',
+          ':partial': 'partial',
+          ':now': nowIso,
+          ':stale': staleRetryBefore,
+        },
+      }));
+    } catch (condErr) {
+      if (condErr.name === 'ConditionalCheckFailedException') {
+        return { sent: false, skipped: true, paymentId, reason: 'Already claimed, alerted, or in cooldown' };
+      }
+      throw condErr;
+    }
+  }
+
+  const { subject, html, text } = buildUnmatchedPaymentAlertEmail(payment);
+  const replyTo = isValidEmail(payment.email) ? [String(payment.email).trim()] : undefined;
+
+  const settled = await Promise.allSettled(
+    pendingRecipients.map(async (recipient) => {
+      const sesRes = await sesClient.send(new SendEmailCommand({
+        Source: sender,
+        Destination: { ToAddresses: [recipient] },
+        ...(replyTo ? { ReplyToAddresses: replyTo } : {}),
+        Message: {
+          Subject: { Data: subject, Charset: 'UTF-8' },
+          Body: {
+            Html: { Data: html, Charset: 'UTF-8' },
+            Text: { Data: text, Charset: 'UTF-8' },
+          },
+        },
+      }));
+      return { recipient, messageId: sesRes.MessageId || '' };
+    })
+  );
+
+  const newlySent = [];
+  const failedTo = [];
+  const messageIds = [];
+  for (let i = 0; i < settled.length; i += 1) {
+    if (settled[i].status === 'fulfilled') {
+      newlySent.push(pendingRecipients[i]);
+      if (settled[i].value.messageId) messageIds.push(settled[i].value.messageId);
+    } else {
+      failedTo.push({ email: pendingRecipients[i], error: settled[i].reason?.message || 'SES send failed' });
+    }
+  }
+
+  const mergedSentTo = Array.from(new Set([...priorSentTo, ...newlySent]));
+  const allDelivered = allRecipients.every((e) => mergedSentTo.includes(e));
+  const nextStatus = allDelivered ? 'sent' : mergedSentTo.length > 0 ? 'partial' : 'failed';
+  const doneIso = new Date().toISOString();
+
+  await dynamoDB.send(new UpdateCommand({
+    TableName: 'bookings',
+    Key: { bookingId: sentinelId },
+    UpdateExpression:
+      'SET recordType = :rt, #st = :internal, matchedPaymentId = :pid, adminEmailStatus = :status, adminEmailSentTo = :sentTo, adminEmailAttemptedAt = :now, adminEmailMessageId = :msgId' +
+      (mergedSentTo.length > 0 ? ', adminEmailSentAt = :now' : '') +
+      (failedTo.length > 0 ? ', adminEmailError = :err' : ' REMOVE adminEmailError'),
+    ExpressionAttributeNames: { '#st': 'status' },
+    ExpressionAttributeValues: {
+      ':rt': 'UNMATCHED_PAYMENT_ALERT',
+      ':internal': 'internal_alert',
+      ':pid': paymentId,
+      ':status': nextStatus,
+      ':sentTo': mergedSentTo,
+      ':now': doneIso,
+      ':msgId': messageIds.join(','),
+      ...(failedTo.length > 0 ? { ':err': failedTo.map((f) => `${f.email}: ${f.error}`).join(' | ').slice(0, 500) } : {}),
+    },
+  }));
+
+  console.log(`[UnmatchedPaymentAlert/SES] ${nextStatus} for ${paymentId} -> ${mergedSentTo.join(', ')}`);
+  return {
+    sent: newlySent.length > 0,
+    status: nextStatus,
+    paymentId,
+    orderId: payment.orderId || '',
+    amount: payment.amount,
+    recipients: mergedSentTo,
+    messageId: messageIds.join(','),
+  };
+}
+
+/**
+ * Reconcile recent captured Razorpay payments against raw DynamoDB bookings.
+ * Any captured payment older than 2 min (and within maxAgeMinutes) with no matching
+ * booking row alerts jeevith@blinklean.com & sunil@blinklean.com exactly once.
+ */
+async function dispatchUnmatchedRazorpayPaymentAlerts(
+  rawBookings = [],
+  { payments = [], maxAgeMinutes = UNMATCHED_PAYMENT_DEFAULT_MAX_AGE_MINUTES, forceCheck = false, maxCount = 5 } = {}
+) {
+  if (!isAutoEmailEnabled() || !Array.isArray(payments) || payments.length === 0) {
+    return { checked: false, attempted: 0, sent: 0, failed: 0, results: [] };
+  }
+
+  const now = Date.now();
+  if (!forceCheck && now - lastUnmatchedPaymentCheckMs < UNMATCHED_PAYMENT_CHECK_INTERVAL_MS) {
+    return { checked: false, skippedThrottle: true, attempted: 0, sent: 0, failed: 0, results: [] };
+  }
+  lastUnmatchedPaymentCheckMs = now;
+
+  const matchedIds = new Set();
+  const sentinelByPaymentId = new Map();
+  for (const b of rawBookings) {
+    if (b?.recordType === 'UNMATCHED_PAYMENT_ALERT' && b.matchedPaymentId) {
+      sentinelByPaymentId.set(b.matchedPaymentId, b);
+      continue;
+    }
+    if (b?.paymentId) matchedIds.add(String(b.paymentId).trim());
+    if (b?.razorpayPaymentId) matchedIds.add(String(b.razorpayPaymentId).trim());
+    if (b?.razorpayOrderId) matchedIds.add(String(b.razorpayOrderId).trim());
+  }
+
+  const maxAgeMs = maxAgeMinutes * 60 * 1000;
+  const candidates = payments
+    .filter((p) => {
+      if (!p?.id || String(p.status || '').toLowerCase() !== 'captured') return false;
+      const capMs = parseTsMs(p.createdAt);
+      if (!capMs) return false;
+      const ageMs = now - capMs;
+      if (ageMs < UNMATCHED_PAYMENT_MIN_AGE_MS || ageMs > maxAgeMs) return false;
+      if (matchedIds.has(p.id) || (p.orderId && matchedIds.has(p.orderId))) return false;
+      const sentinel = sentinelByPaymentId.get(p.id);
+      if (sentinel?.adminEmailStatus === 'sent' || sentinel?.adminEmailStatus === 'sending') return false;
+      if ((sentinel?.adminEmailStatus === 'failed' || sentinel?.adminEmailStatus === 'partial') && !forceCheck) {
+        const lastAttempt = parseTsMs(sentinel.adminEmailAttemptedAt);
+        if (lastAttempt && now - lastAttempt < FAILED_RETRY_COOLDOWN_MS) return false;
+      }
+      return true;
+    })
+    .slice(0, maxCount);
+
+  if (candidates.length === 0) {
+    return { checked: true, attempted: 0, sent: 0, failed: 0, results: [] };
+  }
+
+  const settled = await Promise.allSettled(
+    candidates.map((p) => sendUnmatchedPaymentAlertEmail(p, sentinelByPaymentId.get(p.id) || null, { force: false }))
+  );
+  const results = settled.map((item, idx) =>
+    item.status === 'fulfilled'
+      ? item.value
+      : { sent: false, paymentId: candidates[idx]?.id, error: item.reason?.message || 'Failed' }
+  );
+  const sent = results.filter((r) => r?.sent).length;
+  const failed = results.filter((r) => r && !r.sent && !r.skipped).length;
+  return { checked: true, attempted: candidates.length, sent, failed, results };
+}
+
 module.exports = {
   DEFAULT_ADMIN_EMAILS,
   getAdminNotificationRecipients,
@@ -862,7 +1141,10 @@ module.exports = {
   classifyBookingUpdateEvent,
   enrichBookingForEmail,
   buildBookingEmailContent,
+  buildUnmatchedPaymentAlertEmail,
   sendBookingAdminEmail,
+  sendUnmatchedPaymentAlertEmail,
   sendCustomerBookingConfirmationEmail,
   dispatchPendingNewBookingEmails,
+  dispatchUnmatchedRazorpayPaymentAlerts,
 };

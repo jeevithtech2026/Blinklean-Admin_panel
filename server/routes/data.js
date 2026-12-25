@@ -19,6 +19,7 @@ const {
   sendBookingAdminEmail,
   sendCustomerBookingConfirmationEmail,
   dispatchPendingNewBookingEmails,
+  dispatchUnmatchedRazorpayPaymentAlerts,
 } = require('../utils/emailService');
 
 // ─── SHARED CACHE & PARALLEL SCAN HELPER ─────────────────────────────────────
@@ -188,6 +189,7 @@ function resolveBookingAmount(b) {
 }
 
 function isSkeletonBooking(b) {
+  if (!b || b.recordType === 'UNMATCHED_PAYMENT_ALERT') return true;
   const hasCustomer = Boolean(
     (b.customerName && String(b.customerName).trim() && !String(b.customerName).startsWith('Registered Customer')) ||
     (b.customer && String(b.customer).trim()) ||
@@ -1272,13 +1274,16 @@ router.post('/bookings/notify-admins', async (req, res) => {
   }
 });
 
-// POST /api/v1/data/bookings/send-pending-admin-emails - Flush/retry unsent recent booking emails
+// POST /api/v1/data/bookings/send-pending-admin-emails - Flush/retry unsent recent booking emails + alert on captured Razorpay payments missing a booking
 router.post('/bookings/send-pending-admin-emails', async (req, res) => {
   try {
     const rawBookings = await safeScanAll('bookings', { bypassCache: true });
     const maxAgeMinutes = Number(req.body?.maxAgeMinutes) || 24 * 60;
     const maxCount = Math.min(20, Number(req.body?.maxCount) || 10);
     const retryFailed = req.body?.retryFailed !== false;
+    const checkRazorpay = req.body?.checkRazorpay !== false;
+    const forceRazorpayCheck = Boolean(req.body?.forceRazorpayCheck);
+    const unmatchedMaxAgeMinutes = Number(req.body?.unmatchedMaxAgeMinutes) || 48 * 60;
 
     const realBookings = rawBookings
       .filter((b) => !isSkeletonBooking(b))
@@ -1290,12 +1295,45 @@ router.post('/bookings/send-pending-admin-emails', async (req, res) => {
       retryFailed,
       awaitCompletion: true,
     });
+
+    let razorpayAlerts = { checked: false, attempted: 0, sent: 0, failed: 0, results: [] };
+    if (checkRazorpay) {
+      try {
+        const rzp = await fetchAllRecentRazorpayPayments({ bypassCache: forceRazorpayCheck, maxPages: 1 });
+        if (rzp?.connected && Array.isArray(rzp.payments)) {
+          const normalizedPayments = rzp.payments.map((p) => ({
+            id: p.id,
+            orderId: p.order_id || '',
+            amount: Number(p.amount || 0) / 100,
+            status: p.status,
+            method: p.method || '',
+            vpa: p.vpa || '',
+            bank: p.bank || '',
+            wallet: p.wallet || '',
+            email: p.email || '',
+            contact: p.contact || '',
+            createdAt: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
+          }));
+          razorpayAlerts = await dispatchUnmatchedRazorpayPaymentAlerts(rawBookings, {
+            payments: normalizedPayments,
+            maxAgeMinutes: unmatchedMaxAgeMinutes,
+            forceCheck: forceRazorpayCheck,
+            maxCount: 5,
+          });
+        }
+      } catch (rzpErr) {
+        console.warn('[UnmatchedPaymentAlert] Razorpay check warning:', rzpErr.message);
+        razorpayAlerts = { checked: false, error: rzpErr.message, attempted: 0, sent: 0, failed: 0, results: [] };
+      }
+    }
+
     invalidateCache('bookings');
     res.json({
-      success: summary.failed === 0,
+      success: summary.failed === 0 && razorpayAlerts.failed === 0,
       sender: getSenderEmail(),
       recipients: getAdminNotificationRecipients(),
       ...summary,
+      razorpayAlerts,
     });
   } catch (err) {
     console.error('[AdminEmail/Flush] Error:', err.message);

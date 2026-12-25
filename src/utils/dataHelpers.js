@@ -292,7 +292,7 @@ export function isBookingPaid(b) {
  * Detect orphan GPS-ping skeleton rows that have no customer, service, address, or payment.
  */
 export function isSkeletonBookingRow(b) {
-  if (!b) return true;
+  if (!b || b.recordType === 'UNMATCHED_PAYMENT_ALERT') return true;
   const name = (b.customerName || '').trim();
   const hasCustomer = Boolean(
     (name && name !== 'Registered Customer' && name !== '—') ||

@@ -20,6 +20,7 @@ const {
 } = require('../utils/emailService');
 
 function hasBookingIdentity(booking) {
+  if (!booking || booking.recordType === 'UNMATCHED_PAYMENT_ALERT') return false;
   return Boolean(
     (booking?.customerName && String(booking.customerName).trim()) ||
     (booking?.customerPhone && String(booking.customerPhone).trim()) ||
