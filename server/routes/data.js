@@ -149,6 +149,98 @@ function parseTimestampMs(raw) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function formatIstDateOnly(raw) {
+  const ts = parseTimestampMs(raw);
+  if (!ts) return '';
+  return new Date(ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function formatScheduledArrivalLabelIst(rawOrMs) {
+  const ts = typeof rawOrMs === 'number' ? rawOrMs : parseTimestampMs(rawOrMs);
+  if (!ts) return '';
+  const d = new Date(ts);
+  const day = d.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short',
+  });
+  const time = d
+    .toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+    .toUpperCase();
+  return `${day}, ${time}`;
+}
+
+function resolveArrivalFields(b = {}) {
+  const rawReadable = (
+    b.scheduledArrivalTime ||
+    b.scheduled_arrival_time ||
+    b.confirmedArrivalTime ||
+    b.confirmed_arrival_time ||
+    ''
+  ).toString().trim();
+  const rawIso = (
+    b.scheduledArrivalAt ||
+    b.scheduled_arrival_at ||
+    b.confirmedArrivalAt ||
+    b.confirmed_arrival_at ||
+    ''
+  ).toString().trim();
+  const isoMs = rawIso ? parseTimestampMs(rawIso) : 0;
+  const scheduledArrivalAt = isoMs ? new Date(isoMs).toISOString() : rawIso;
+  const scheduledArrivalTime = rawReadable || (isoMs ? formatScheduledArrivalLabelIst(isoMs) : '');
+  const arrivalUpdatedAt = (b.arrivalUpdatedAt || b.arrival_updated_at || '').toString().trim();
+  const rawCount = b.arrivalUpdateCount ?? b.arrival_update_count;
+  const arrivalUpdateCount =
+    rawCount !== undefined && rawCount !== null && rawCount !== '' && !Number.isNaN(Number(rawCount))
+      ? Number(rawCount)
+      : (scheduledArrivalTime || scheduledArrivalAt ? 1 : 0);
+  return {
+    scheduledArrivalTime,
+    scheduledArrivalAt,
+    arrivalUpdatedAt,
+    arrivalUpdateCount,
+    isoMs,
+  };
+}
+
+const ACTIVE_SCHEDULE_OVERLAP_STATUSES = new Set([
+  'accepted', 'scheduled', 'enRoute', 'reached', 'arrived',
+  'assessmentCompleted', 'inProgress', 'confirmed', 'assigned', 'open',
+]);
+const SCHEDULE_PROMOTABLE_STATUSES = new Set(['pending', 'accepted', 'confirmed', 'assigned', 'open']);
+
+function computePartnerScheduleOverlaps(allBookings, targetBookingId, partnerId, candidateAtMs, windowMinutes = 60) {
+  const safePartner = normalizePartnerId(partnerId);
+  if (safePartner === 'UNASSIGNED' || !candidateAtMs) return [];
+  const windowMs = windowMinutes * 60 * 1000;
+  const warnings = [];
+  for (const other of allBookings || []) {
+    const otherId = other.bookingId || other.id || '';
+    if (!otherId || otherId === targetBookingId) continue;
+    if (normalizePartnerId(other.partnerId) !== safePartner) continue;
+    const otherStatus = normalizeBookingStatus(other.status);
+    if (!ACTIVE_SCHEDULE_OVERLAP_STATUSES.has(otherStatus)) continue;
+    const otherArrival = resolveArrivalFields(other);
+    if (!otherArrival.isoMs) continue;
+    const diffMs = Math.abs(otherArrival.isoMs - candidateAtMs);
+    if (diffMs < windowMs) {
+      warnings.push({
+        bookingId: otherId,
+        customerName: other.customerName || 'Customer',
+        scheduledArrivalTime: otherArrival.scheduledArrivalTime,
+        scheduledArrivalAt: otherArrival.scheduledArrivalAt,
+        diffMinutes: Math.round(diffMs / 60000),
+      });
+    }
+  }
+  return warnings;
+}
+
 function normalizeBookingStatus(raw) {
   const s = String(raw || 'pending').trim();
   const key = s.toLowerCase().replace(/[\s_-]+/g, '');
@@ -1154,7 +1246,15 @@ router.get('/bookings', async (req, res) => {
           String(b.serviceId || '').toLowerCase() === 'scrap' ||
           /scrap|recycl/i.test(`${b.serviceId || ''} ${b.serviceName || ''} ${b.serviceCategory || ''}`)
         );
-        const rawArrivalCount = b.arrivalUpdateCount ?? b.arrival_update_count ?? (b.scheduledArrivalTime || b.scheduledArrivalAt ? 1 : 0);
+        const resolvedArrival = resolveArrivalFields(b);
+        const explicitDate = b.date || b.preferredDate || b.preferred_date || b.bookingDate || '';
+        const explicitTime = b.time || b.preferredTimeSlot || b.preferred_time_slot || b.slot || b.startTime || '';
+        const fallbackPickupDate = b.pickupDate || b.pickup_date || '';
+        const resolvedDate =
+          explicitDate ||
+          (fallbackPickupDate ? formatIstDateOnly(fallbackPickupDate) || String(fallbackPickupDate) : '') ||
+          (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(explicitTime)) ? formatIstDateOnly(explicitTime) : '') ||
+          (resolvedCreatedAt ? formatIstDateOnly(resolvedCreatedAt) : '');
 
         return {
           ...b,
@@ -1188,15 +1288,15 @@ router.get('/bookings', async (req, res) => {
           predictedPrice: Number(b.predictedPrice ?? b.predicted_price ?? 0) || 0,
           status: canonicalStatus,
           rawStatus: b.status || 'pending',
-          scheduledArrivalTime: b.scheduledArrivalTime || b.scheduled_arrival_time || '',
-          scheduledArrivalAt: b.scheduledArrivalAt || b.scheduled_arrival_at || '',
-          arrivalUpdatedAt: b.arrivalUpdatedAt || b.arrival_updated_at || '',
-          arrivalUpdateCount: Number(rawArrivalCount) || 0,
+          scheduledArrivalTime: resolvedArrival.scheduledArrivalTime,
+          scheduledArrivalAt: resolvedArrival.scheduledArrivalAt,
+          arrivalUpdatedAt: resolvedArrival.arrivalUpdatedAt,
+          arrivalUpdateCount: resolvedArrival.arrivalUpdateCount,
           rejectionReason: b.rejectionReason || b.rejection_reason || '',
           statusReason: b.statusReason || b.status_reason || '',
           cancellationReason: b.cancellationReason || b.cancellation_reason || '',
-          date: b.date || b.preferredDate || b.preferred_date || b.bookingDate || (resolvedCreatedAt ? resolvedCreatedAt.split('T')[0] : 'Today'),
-          time: b.time || b.preferredTimeSlot || b.preferred_time_slot || b.slot || b.startTime || '10:00 AM',
+          date: resolvedDate,
+          time: explicitTime || fallbackPickupDate || '',
           paymentMethod: b.paymentMethod || b.paymentMode || (paymentId ? 'Razorpay / Online' : 'Cash / Free Pickup'),
           createdAt: resolvedCreatedAt,
           updatedAt: b.updatedAt || b.updated_at || resolvedCreatedAt,
@@ -1385,7 +1485,22 @@ router.get('/bookings/:bookingId', async (req, res) => {
       Key: { bookingId: req.params.bookingId },
     }));
     if (!result.Item) return res.status(404).json({ success: false, error: 'Booking not found' });
-    res.json({ success: true, data: result.Item });
+    const item = result.Item;
+    const arrival = resolveArrivalFields(item);
+    res.json({
+      success: true,
+      data: {
+        ...item,
+        bookingId: item.bookingId || item.id || req.params.bookingId,
+        status: normalizeBookingStatus(item.status),
+        rawStatus: item.status || 'pending',
+        partnerId: normalizePartnerId(item.partnerId),
+        scheduledArrivalTime: arrival.scheduledArrivalTime,
+        scheduledArrivalAt: arrival.scheduledArrivalAt,
+        arrivalUpdatedAt: arrival.arrivalUpdatedAt,
+        arrivalUpdateCount: arrival.arrivalUpdateCount,
+      },
+    });
   } catch (err) {
     console.error('[Bookings] Get error:', err.message);
     res.status(500).json({ success: false, error: err.message });
@@ -1397,8 +1512,8 @@ async function handleUpdateBookingStatus(req, res) {
   try {
     const { bookingId } = req.params;
     const body = req.body || {};
-    const nowIso = body.updatedAt || new Date().toISOString();
-    const updatedBy = body.updatedBy || 'admin';
+    const nowIso = new Date().toISOString();
+    const updatedBy = String(body.updatedBy || 'admin').trim() || 'admin';
 
     const existingRes = await dynamoDB.send(new GetCommand({
       TableName: 'bookings',
@@ -1409,16 +1524,26 @@ async function handleUpdateBookingStatus(req, res) {
       return res.status(404).json({ success: false, error: `Booking ${bookingId} not found` });
     }
 
+    const existingStatus = normalizeBookingStatus(existing.status);
+    const existingUpdatedAt = existing.updatedAt || existing.updated_at || '';
+    const existingArrival = resolveArrivalFields(existing);
+
     // Optimistic concurrency conflict check (HTTP 409) unless admin explicitly overrides
     if (!body.forceOverride) {
-      const existingUpdatedAt = existing.updatedAt || existing.updated_at || '';
-      const existingStatus = normalizeBookingStatus(existing.status);
       if (body.expectedUpdatedAt && existingUpdatedAt && body.expectedUpdatedAt !== existingUpdatedAt) {
         return res.status(409).json({
           success: false,
           code: 'CONFLICT',
           error: 'This booking was modified since you opened it (e.g., claimed or updated by a partner). Refreshed latest data.',
-          data: { ...existing, status: existingStatus, partnerId: normalizePartnerId(existing.partnerId) },
+          data: {
+            ...existing,
+            status: existingStatus,
+            partnerId: normalizePartnerId(existing.partnerId),
+            scheduledArrivalTime: existingArrival.scheduledArrivalTime,
+            scheduledArrivalAt: existingArrival.scheduledArrivalAt,
+            arrivalUpdatedAt: existingArrival.arrivalUpdatedAt,
+            arrivalUpdateCount: existingArrival.arrivalUpdateCount,
+          },
         });
       }
       if (body.expectedStatus && normalizeBookingStatus(body.expectedStatus) !== existingStatus) {
@@ -1426,12 +1551,67 @@ async function handleUpdateBookingStatus(req, res) {
           success: false,
           code: 'CONFLICT',
           error: `Status changed from "${body.expectedStatus}" to "${existingStatus}" before your update. Refreshed latest data.`,
-          data: { ...existing, status: existingStatus, partnerId: normalizePartnerId(existing.partnerId) },
+          data: {
+            ...existing,
+            status: existingStatus,
+            partnerId: normalizePartnerId(existing.partnerId),
+            scheduledArrivalTime: existingArrival.scheduledArrivalTime,
+            scheduledArrivalAt: existingArrival.scheduledArrivalAt,
+            arrivalUpdatedAt: existingArrival.arrivalUpdatedAt,
+            arrivalUpdateCount: existingArrival.arrivalUpdateCount,
+          },
         });
       }
     }
 
-    const nextStatus = body.status ? normalizeBookingStatus(body.status) : null;
+    // Validate and normalize order-specific arrival scheduling fields
+    const hasArrivalAtInput = Object.prototype.hasOwnProperty.call(body, 'scheduledArrivalAt') && String(body.scheduledArrivalAt || '').trim() !== '';
+    const hasArrivalTimeInput = Object.prototype.hasOwnProperty.call(body, 'scheduledArrivalTime') && String(body.scheduledArrivalTime || '').trim() !== '';
+    let nextArrivalAt = existingArrival.scheduledArrivalAt;
+    let nextArrivalTime = existingArrival.scheduledArrivalTime;
+    let nextArrivalAtMs = existingArrival.isoMs;
+    let arrivalChanged = false;
+
+    if (hasArrivalAtInput) {
+      const parsedMs = parseTimestampMs(body.scheduledArrivalAt);
+      if (!parsedMs) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid scheduledArrivalAt timestamp. Please provide a valid ISO date/time.',
+        });
+      }
+      // Allow 2-minute grace window for minor client/server clock skew
+      if (!body.forceOverride && parsedMs < Date.now() - 2 * 60 * 1000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Scheduled arrival time cannot be in the past. Please choose a future date and time.',
+        });
+      }
+      nextArrivalAtMs = parsedMs;
+      nextArrivalAt = new Date(parsedMs).toISOString();
+      nextArrivalTime = hasArrivalTimeInput
+        ? String(body.scheduledArrivalTime).trim()
+        : formatScheduledArrivalLabelIst(parsedMs);
+      arrivalChanged =
+        nextArrivalAt !== existingArrival.scheduledArrivalAt ||
+        nextArrivalTime !== existingArrival.scheduledArrivalTime;
+    } else if (hasArrivalTimeInput) {
+      nextArrivalTime = String(body.scheduledArrivalTime).trim();
+      arrivalChanged = nextArrivalTime !== existingArrival.scheduledArrivalTime;
+    }
+
+    let nextStatus = body.status ? normalizeBookingStatus(body.status) : null;
+    if (!nextStatus && (hasArrivalAtInput || hasArrivalTimeInput) && SCHEDULE_PROMOTABLE_STATUSES.has(existingStatus)) {
+      nextStatus = 'scheduled';
+    }
+
+    if (nextStatus === 'scheduled' && !nextArrivalAt && !nextArrivalTime) {
+      return res.status(400).json({
+        success: false,
+        error: 'A confirmed arrival time (scheduledArrivalAt / scheduledArrivalTime) is required when setting status to "scheduled".',
+      });
+    }
+
     if (nextStatus === 'rejected') {
       const reason = String(body.rejectionReason || body.statusReason || '').trim();
       if (!reason) {
@@ -1470,12 +1650,15 @@ async function handleUpdateBookingStatus(req, res) {
     }
 
     // Never persist partnerId as null in DynamoDB — always use "UNASSIGNED"
-    if (Object.prototype.hasOwnProperty.call(body, 'partnerId')) {
-      const safePartnerId = normalizePartnerId(body.partnerId);
-      sets.push('partnerId = :partnerId');
-      values[':partnerId'] = safePartnerId;
+    const finalPartnerId = Object.prototype.hasOwnProperty.call(body, 'partnerId')
+      ? normalizePartnerId(body.partnerId)
+      : normalizePartnerId(existing.partnerId);
 
-      if (safePartnerId === 'UNASSIGNED') {
+    if (Object.prototype.hasOwnProperty.call(body, 'partnerId')) {
+      sets.push('partnerId = :partnerId');
+      values[':partnerId'] = finalPartnerId;
+
+      if (finalPartnerId === 'UNASSIGNED') {
         sets.push('partnerName = :emptyStr', 'partnerPhone = :emptyStr', 'assignedPartnerName = :emptyStr', 'assignedPartnerPhone = :emptyStr');
         values[':emptyStr'] = '';
       } else {
@@ -1499,22 +1682,27 @@ async function handleUpdateBookingStatus(req, res) {
       }
     }
 
-    // Arrival scheduling fields
-    if (body.scheduledArrivalTime !== undefined) {
+    // Order-specific arrival scheduling fields (never overwrites unrelated bookings; strictly monotonic counter)
+    if (hasArrivalAtInput || hasArrivalTimeInput) {
       sets.push('scheduledArrivalTime = :scheduledArrivalTime');
-      values[':scheduledArrivalTime'] = String(body.scheduledArrivalTime || '').trim();
-    }
-    if (body.scheduledArrivalAt !== undefined) {
-      sets.push('scheduledArrivalAt = :scheduledArrivalAt');
-      values[':scheduledArrivalAt'] = String(body.scheduledArrivalAt || '').trim();
-    }
-    if (body.arrivalUpdatedAt !== undefined) {
-      sets.push('arrivalUpdatedAt = :arrivalUpdatedAt');
-      values[':arrivalUpdatedAt'] = String(body.arrivalUpdatedAt || nowIso);
-    }
-    if (body.arrivalUpdateCount !== undefined && !Number.isNaN(Number(body.arrivalUpdateCount))) {
-      sets.push('arrivalUpdateCount = :arrivalUpdateCount');
-      values[':arrivalUpdateCount'] = Number(body.arrivalUpdateCount);
+      values[':scheduledArrivalTime'] = nextArrivalTime;
+      if (hasArrivalAtInput) {
+        sets.push('scheduledArrivalAt = :scheduledArrivalAt');
+        values[':scheduledArrivalAt'] = nextArrivalAt;
+      }
+      if (arrivalChanged || existingArrival.arrivalUpdateCount === 0) {
+        const clientCount = Number(body.arrivalUpdateCount);
+        const nextCount = Math.max(
+          existingArrival.arrivalUpdateCount + 1,
+          Number.isFinite(clientCount) && clientCount > 0 ? clientCount : 1
+        );
+        const arrUpdatedIso = body.arrivalUpdatedAt && parseTimestampMs(body.arrivalUpdatedAt)
+          ? new Date(parseTimestampMs(body.arrivalUpdatedAt)).toISOString()
+          : nowIso;
+        sets.push('arrivalUpdatedAt = :arrivalUpdatedAt', 'arrivalUpdateCount = :arrivalUpdateCount');
+        values[':arrivalUpdatedAt'] = arrUpdatedIso;
+        values[':arrivalUpdateCount'] = nextCount;
+      }
     }
 
     // Reasons
@@ -1531,6 +1719,20 @@ async function handleUpdateBookingStatus(req, res) {
       values[':cancellationReason'] = String(body.cancellationReason || '').trim();
     }
 
+    // Atomic DynamoDB ConditionExpression to prevent lost updates during concurrent Partner App writes
+    const conditions = [];
+    if (!body.forceOverride) {
+      if (body.expectedUpdatedAt && existing.updatedAt) {
+        conditions.push('updatedAt = :expectedUpdatedAt');
+        values[':expectedUpdatedAt'] = existing.updatedAt;
+      }
+      if (body.expectedStatus && existing.status !== undefined) {
+        names['#st'] = 'status';
+        conditions.push('#st = :expectedRawStatus');
+        values[':expectedRawStatus'] = existing.status;
+      }
+    }
+
     const updateParams = {
       TableName: 'bookings',
       Key: { bookingId },
@@ -1538,23 +1740,66 @@ async function handleUpdateBookingStatus(req, res) {
       ExpressionAttributeValues: values,
       ReturnValues: 'ALL_NEW',
     };
+    if (conditions.length > 0) {
+      updateParams.ConditionExpression = conditions.join(' AND ');
+    }
     if (Object.keys(names).length > 0) {
       updateParams.ExpressionAttributeNames = names;
     }
 
-    const result = await dynamoDB.send(new UpdateCommand(updateParams));
+    let result;
+    try {
+      result = await dynamoDB.send(new UpdateCommand(updateParams));
+    } catch (condErr) {
+      if (condErr.name === 'ConditionalCheckFailedException') {
+        const freshRes = await dynamoDB.send(new GetCommand({ TableName: 'bookings', Key: { bookingId } }));
+        const fresh = freshRes.Item || existing;
+        const freshArr = resolveArrivalFields(fresh);
+        return res.status(409).json({
+          success: false,
+          code: 'CONFLICT',
+          error: 'This booking was updated concurrently by another user or partner. Refreshed latest data.',
+          data: {
+            ...fresh,
+            status: normalizeBookingStatus(fresh.status),
+            partnerId: normalizePartnerId(fresh.partnerId),
+            scheduledArrivalTime: freshArr.scheduledArrivalTime,
+            scheduledArrivalAt: freshArr.scheduledArrivalAt,
+            arrivalUpdatedAt: freshArr.arrivalUpdatedAt,
+            arrivalUpdateCount: freshArr.arrivalUpdateCount,
+          },
+        });
+      }
+      throw condErr;
+    }
+
     invalidateCache('bookings');
 
+    // Non-blocking check for same-partner overlapping scheduled bookings (read-only warning for Admin UI)
+    let overlapWarnings = [];
+    if ((hasArrivalAtInput || Object.prototype.hasOwnProperty.call(body, 'partnerId')) && finalPartnerId !== 'UNASSIGNED' && nextArrivalAtMs) {
+      const allBookings = await safeScanAll('bookings', { bypassCache: true });
+      overlapWarnings = computePartnerScheduleOverlaps(allBookings, bookingId, finalPartnerId, nextArrivalAtMs, 60);
+    }
+
     const updatedItem = result.Attributes || {};
+    const updatedArrival = resolveArrivalFields(updatedItem);
     res.json({
       success: true,
       message: nextStatus
         ? `Booking ${bookingId} updated to ${nextStatus}`
         : `Booking ${bookingId} updated successfully`,
+      overlapWarnings,
       data: {
         ...updatedItem,
+        bookingId: updatedItem.bookingId || updatedItem.id || bookingId,
         status: normalizeBookingStatus(updatedItem.status),
+        rawStatus: updatedItem.status || 'pending',
         partnerId: normalizePartnerId(updatedItem.partnerId),
+        scheduledArrivalTime: updatedArrival.scheduledArrivalTime,
+        scheduledArrivalAt: updatedArrival.scheduledArrivalAt,
+        arrivalUpdatedAt: updatedArrival.arrivalUpdatedAt,
+        arrivalUpdateCount: updatedArrival.arrivalUpdateCount,
       },
     });
   } catch (err) {

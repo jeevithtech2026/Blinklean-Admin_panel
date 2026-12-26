@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert, ArrowUpDown, ChevronLeft, ChevronRight, Search,
   Clock, CreditCard, Calendar, UserCheck, AlertCircle, Recycle,
-  CalendarClock, Phone, MapPin, Eye, Tag, Trash2, SlidersHorizontal, X
+  CalendarClock, Phone, MapPin, Eye, Tag, Trash2, SlidersHorizontal, X, AlertTriangle
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import axiosInstance from '../api/axiosInstance';
@@ -21,10 +21,12 @@ import {
   matchesStatusFilter,
   getStatusMeta,
   formatArrivalRelativeLabel,
+  buildPartnerOverlapMap,
 } from '../utils/bookingWorkflow';
 
 const BookingsTable = ({
   bookings,
+  allBookings,
   partners = [],
   statusFilter = 'all',
   onStatusFilterChange,
@@ -35,6 +37,7 @@ const BookingsTable = ({
   onClearFocusBookingId,
 }) => {
   const { density } = useTheme();
+  const effectiveAllBookings = Array.isArray(allBookings) ? allBookings : bookings;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [partnerFilter, setPartnerFilter] = useState('');
@@ -50,20 +53,31 @@ const BookingsTable = ({
   const [selectedBookingId, setSelectedBookingId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
 
-  const selectedBooking = useMemo(
-    () => (selectedBookingId ? bookings.find((b) => b.bookingId === selectedBookingId) || null : null),
-    [bookings, selectedBookingId]
+  const partnerOverlapMap = useMemo(
+    () => buildPartnerOverlapMap(effectiveAllBookings, 60),
+    [effectiveAllBookings]
   );
+
+  const selectedBooking = useMemo(() => {
+    if (!selectedBookingId) return null;
+    return (
+      bookings.find((b) => b.bookingId === selectedBookingId) ||
+      effectiveAllBookings.find((b) => b.bookingId === selectedBookingId) ||
+      null
+    );
+  }, [bookings, effectiveAllBookings, selectedBookingId]);
 
   // Deep link support from notification bell click (?bookingId=...)
   useEffect(() => {
     if (!focusBookingId) return;
-    const match = bookings.find((b) => b.bookingId === focusBookingId);
+    const match =
+      bookings.find((b) => b.bookingId === focusBookingId) ||
+      effectiveAllBookings.find((b) => b.bookingId === focusBookingId);
     if (match) {
       setSelectedBookingId(match.bookingId);
       onClearFocusBookingId?.();
     }
-  }, [focusBookingId, bookings, onClearFocusBookingId]);
+  }, [focusBookingId, bookings, effectiveAllBookings, onClearFocusBookingId]);
 
   const handleDeleteBooking = async (booking) => {
     const id = booking?.bookingId || booking?.id;
@@ -131,6 +145,8 @@ const BookingsTable = ({
           b.partnerId,
           b.paymentId,
           b.razorpayPaymentId,
+          b.scheduledArrivalTime,
+          b.scheduledArrivalAt,
         ]
           .filter(Boolean)
           .join(' ')
@@ -171,6 +187,9 @@ const BookingsTable = ({
       } else if (sortField === 'createdAt') {
         valA = parseBookingTimestamp(a.createdAt || a.updatedAt);
         valB = parseBookingTimestamp(b.createdAt || b.updatedAt);
+      } else if (sortField === 'scheduledArrivalAt') {
+        valA = parseBookingTimestamp(a.scheduledArrivalAt || a.scheduledArrivalTime);
+        valB = parseBookingTimestamp(b.scheduledArrivalAt || b.scheduledArrivalTime);
       } else {
         valA = (valA || '').toString().toLowerCase();
         valB = (valB || '').toString().toLowerCase();
@@ -324,7 +343,9 @@ const BookingsTable = ({
                 <th className={thPadding} onClick={() => handleSort('status')}>
                   <div className="flex items-center gap-1.5 cursor-pointer">Status {renderSortIndicator('status')}</div>
                 </th>
-                <th className={thPadding}>Confirmed / Slot</th>
+                <th className={thPadding} onClick={() => handleSort('scheduledArrivalAt')}>
+                  <div className="flex items-center gap-1.5 cursor-pointer">Confirmed / Slot {renderSortIndicator('scheduledArrivalAt')}</div>
+                </th>
                 <th className={thPadding} onClick={() => handleSort('createdAt')}>
                   <div className="flex items-center gap-1.5 cursor-pointer">Booked On {renderSortIndicator('createdAt')}</div>
                 </th>
@@ -496,18 +517,62 @@ const BookingsTable = ({
 
                       {/* Confirmed Arrival / Preferred Slot */}
                       <td className={tdPadding}>
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 text-xs">
-                          <Calendar className={`h-3.5 w-3.5 ${schedule.isConfirmed ? 'text-indigo-500' : 'text-slate-400'}`} />
-                          <span>{schedule.date}</span>
-                        </div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 ml-5">
-                          {arrivalRel || schedule.time}
-                        </div>
-                        {arrivalCount > 1 && (
-                          <span className="inline-flex items-center mt-1 ml-5 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 text-[9px] font-extrabold">
-                            UPDATED {arrivalCount}x
-                          </span>
-                        )}
+                        {(() => {
+                          const overlaps = partnerOverlapMap.get(booking.bookingId) || [];
+                          if (schedule.isConfirmed) {
+                            const highlightClass = schedule.isOverdue
+                              ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/80 text-rose-800 dark:text-rose-200'
+                              : arrivalCount > 1
+                              ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/80 text-amber-900 dark:text-amber-200'
+                              : 'bg-indigo-50 dark:bg-indigo-950/35 border-indigo-200 dark:border-indigo-800/80 text-indigo-900 dark:text-indigo-200';
+                            return (
+                              <div className={`rounded-xl border px-2.5 py-1.5 w-fit max-w-[200px] ${highlightClass}`}>
+                                <div className="flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-wider opacity-85">
+                                  <CalendarClock className="h-3 w-3 shrink-0" />
+                                  <span>{schedule.isOverdue ? 'Arrival Overdue' : 'Confirmed Arrival'}</span>
+                                </div>
+                                <div className="font-extrabold text-xs mt-0.5 leading-snug">
+                                  {schedule.date}
+                                </div>
+                                <div className="text-[10px] font-semibold opacity-80 mt-0.5">
+                                  {arrivalRel || schedule.istTime || 'Confirmed (IST)'}
+                                </div>
+                                {(arrivalCount > 1 || overlaps.length > 0) && (
+                                  <div className="flex flex-wrap gap-1 mt-1">
+                                    {arrivalCount > 1 && (
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-[9px] font-extrabold">
+                                        UPDATED {arrivalCount}x
+                                      </span>
+                                    )}
+                                    {overlaps.length > 0 && (
+                                      <span
+                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-200 border border-rose-200 dark:border-rose-700 text-[9px] font-extrabold"
+                                        title={`Same partner overlap with: ${overlaps.map((o) => `${o.bookingId} (${o.scheduledArrivalTime})`).join(', ')}`}
+                                      >
+                                        <AlertTriangle className="h-2.5 w-2.5" />
+                                        Overlap ({overlaps.length})
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+                          return (
+                            <div>
+                              <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 block">
+                                Preferred slot
+                              </span>
+                              <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 text-xs mt-0.5">
+                                <Calendar className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                <span>{schedule.date}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 ml-5">
+                                {schedule.time}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       {/* Booked On */}
@@ -624,10 +689,12 @@ const BookingsTable = ({
         </div>
       </div>
 
-      {/* Complete Booking Details & Admin Actions Modal */}
+      {/* Complete Booking Details & Admin Actions Modal (keyed by bookingId for strict per-order isolation) */}
       {selectedBooking && (
         <BookingDetailsModal
+          key={selectedBooking.bookingId}
           booking={selectedBooking}
+          allBookings={effectiveAllBookings}
           partners={partners}
           onClose={() => setSelectedBookingId(null)}
           onBookingUpdated={onBookingUpdated}

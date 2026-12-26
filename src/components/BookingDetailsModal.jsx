@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X, User, Phone, MessageSquare, MapPin, ExternalLink, KeyRound, CalendarClock,
   Receipt, ShieldCheck, Loader2, Recycle, AlertTriangle, XCircle, CheckCircle,
@@ -9,6 +9,7 @@ import { useNotification } from '../context/NotificationContext';
 import {
   classifyServiceCategory,
   isScrapBooking,
+  isActiveBookingStatus,
   formatInr,
   formatIstDateTime,
   formatBookingSchedule,
@@ -21,40 +22,18 @@ import {
   getBookingTimelineSteps,
   formatScheduledArrivalLabel,
   formatArrivalRelativeLabel,
+  getIstDateInputValue,
+  extractIstDateTimeInputs,
+  parseIstDateTimeInputs,
+  findPartnerArrivalOverlaps,
   updateBookingStatusApi,
   resendBookingConfirmationApi,
   sendBookingToAdminEmailApi,
 } from '../utils/bookingWorkflow';
 
-function getTodayDateStr() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function getDefaultFutureTimeStr() {
-  const future = new Date(Date.now() + 60 * 60 * 1000);
-  const hh = String(future.getHours()).padStart(2, '0');
-  const mm = String(Math.ceil(future.getMinutes() / 5) * 5 % 60).padStart(2, '0');
-  return `${hh}:${mm}`;
-}
-
-function extractDateTimeInputs(isoStr) {
-  if (!isoStr) return { date: getTodayDateStr(), time: getDefaultFutureTimeStr() };
-  const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return { date: getTodayDateStr(), time: getDefaultFutureTimeStr() };
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return { date: `${y}-${m}-${day}`, time: `${hh}:${mm}` };
-}
-
 const BookingDetailsModal = ({
   booking,
+  allBookings = [],
   partners = [],
   onClose,
   onBookingUpdated,
@@ -62,9 +41,17 @@ const BookingDetailsModal = ({
 }) => {
   const { showNotification } = useNotification();
   const [liveBooking, setLiveBooking] = useState(booking);
+  const activeBookingIdRef = useRef(booking?.bookingId || '');
+
+  // Track which form panels have unsaved local edits so 12s live AWS updates
+  // immediately reflect remote Partner/Admin changes without clobbering active typing.
+  const [isPartnerDirty, setIsPartnerDirty] = useState(false);
+  const [isScheduleDirty, setIsScheduleDirty] = useState(false);
+  const [isStatusDirty, setIsStatusDirty] = useState(false);
 
   // Sync local view when parent refreshes booking list
   useEffect(() => {
+    activeBookingIdRef.current = booking?.bookingId || '';
     setLiveBooking(booking);
   }, [booking]);
 
@@ -74,8 +61,8 @@ const BookingDetailsModal = ({
   // Partner Assignment form
   const [selectedPartnerId, setSelectedPartnerId] = useState(normalizePartnerId(booking?.partnerId));
 
-  // Schedule / Reschedule exact arrival form
-  const initialInputs = useMemo(() => extractDateTimeInputs(booking?.scheduledArrivalAt), [booking?.scheduledArrivalAt]);
+  // Schedule / Reschedule exact arrival form (explicitly in IST Asia/Kolkata)
+  const initialInputs = useMemo(() => extractIstDateTimeInputs(booking?.scheduledArrivalAt), [booking?.scheduledArrivalAt]);
   const [arrivalDate, setArrivalDate] = useState(initialInputs.date);
   const [arrivalTime, setArrivalTime] = useState(initialInputs.time);
 
@@ -106,10 +93,39 @@ const BookingDetailsModal = ({
     });
   }, [partners]);
 
+  // Keep non-dirty controls synchronized when Partner App or another Admin updates this order live
   useEffect(() => {
     if (!booking) return;
+    if (!isPartnerDirty) {
+      setSelectedPartnerId(normalizePartnerId(booking.partnerId));
+    }
+  }, [booking?.bookingId, booking?.partnerId, isPartnerDirty]);
+
+  useEffect(() => {
+    if (!booking) return;
+    if (!isScheduleDirty && booking.scheduledArrivalAt) {
+      const parsed = extractIstDateTimeInputs(booking.scheduledArrivalAt);
+      setArrivalDate(parsed.date);
+      setArrivalTime(parsed.time);
+    }
+  }, [booking?.bookingId, booking?.scheduledArrivalAt, isScheduleDirty]);
+
+  useEffect(() => {
+    if (!booking) return;
+    if (!isStatusDirty) {
+      setNextStatus(booking.status || 'pending');
+      setRejectionReason(booking.rejectionReason || booking.statusReason || '');
+      setCancellationReason(booking.cancellationReason || '');
+    }
+  }, [booking?.bookingId, booking?.status, booking?.rejectionReason, booking?.statusReason, booking?.cancellationReason, isStatusDirty]);
+
+  useEffect(() => {
+    if (!booking) return;
+    setIsPartnerDirty(false);
+    setIsScheduleDirty(false);
+    setIsStatusDirty(false);
     setSelectedPartnerId(normalizePartnerId(booking.partnerId));
-    const parsed = extractDateTimeInputs(booking.scheduledArrivalAt);
+    const parsed = extractIstDateTimeInputs(booking.scheduledArrivalAt);
     setArrivalDate(parsed.date);
     setArrivalTime(parsed.time);
     setNextStatus(booking.status || 'pending');
@@ -133,6 +149,39 @@ const BookingDetailsModal = ({
   const isPartnerAssigned = liveBooking.partnerId && liveBooking.partnerId !== 'UNASSIGNED';
   const arrivalCount = Number(liveBooking.arrivalUpdateCount || 0);
   const arrivalRelative = liveBooking.scheduledArrivalAt ? formatArrivalRelativeLabel(liveBooking.scheduledArrivalAt) : '';
+  const hasConfirmedArrival = Boolean(liveBooking.scheduledArrivalTime || liveBooking.scheduledArrivalAt);
+
+  const schedulePreviewDate = parseIstDateTimeInputs(arrivalDate, arrivalTime);
+  const schedulePreviewLabel = schedulePreviewDate ? formatScheduledArrivalLabel(schedulePreviewDate) : '';
+
+  // Effective partner for scheduling overlap check: keep already-assigned partner unless unassigned
+  const effectiveSchedulePartnerId = isPartnerAssigned
+    ? liveBooking.partnerId
+    : normalizePartnerId(selectedPartnerId);
+
+  const candidateOverlaps = schedulePreviewDate && effectiveSchedulePartnerId !== 'UNASSIGNED'
+    ? findPartnerArrivalOverlaps(
+        allBookings,
+        { ...liveBooking, partnerId: effectiveSchedulePartnerId },
+        schedulePreviewDate.getTime(),
+        60
+      )
+    : [];
+
+  const existingOverlaps = liveBooking.scheduledArrivalAt && isPartnerAssigned
+    ? findPartnerArrivalOverlaps(allBookings, liveBooking, liveBooking.scheduledArrivalAt, 60)
+    : [];
+
+  const otherPartnerActiveBookings = effectiveSchedulePartnerId !== 'UNASSIGNED'
+    ? (allBookings || []).filter(
+        (other) =>
+          other?.bookingId &&
+          other.bookingId !== liveBooking.bookingId &&
+          normalizePartnerId(other.partnerId) === effectiveSchedulePartnerId &&
+          isActiveBookingStatus(other.status) &&
+          (other.scheduledArrivalTime || other.scheduledArrivalAt)
+      )
+    : [];
 
   const bookedIst = formatIstDateTime(liveBooking.createdAt, { includeSeconds: true });
   const acceptedIst = formatIstDateTime(liveBooking.acceptedAt, { includeSeconds: true });
@@ -156,11 +205,12 @@ const BookingDetailsModal = ({
   const paymentId = liveBooking.paymentId || liveBooking.razorpayPaymentId;
 
   const applyUpdate = async (actionKey, payload, successLabel) => {
+    const targetBookingId = liveBooking.bookingId;
     const previousSnapshot = liveBooking;
     setActionState({ active: actionKey, error: '', conflict: false, success: '', lastPayload: { actionKey, payload, successLabel } });
 
     try {
-      const res = await updateBookingStatusApi(liveBooking.bookingId, {
+      const res = await updateBookingStatusApi(targetBookingId, {
         ...payload,
         expectedUpdatedAt: previousSnapshot.updatedAt || undefined,
         expectedStatus: previousSnapshot.status || undefined,
@@ -170,16 +220,41 @@ const BookingDetailsModal = ({
         ...previousSnapshot,
         ...payload,
         ...(res?.data || {}),
-        partnerId: normalizePartnerId((res?.data?.partnerId ?? payload.partnerId ?? previousSnapshot.partnerId)),
+        bookingId: targetBookingId,
+        partnerId: normalizePartnerId(res?.data?.partnerId ?? payload.partnerId ?? previousSnapshot.partnerId),
       };
       const normalized = normalizeBookingsList([mergedRaw])[0] || mergedRaw;
+
+      // Discard stale modal updates if admin switched orders mid-flight
+      if (activeBookingIdRef.current !== targetBookingId) return;
+
       setLiveBooking(normalized);
       onBookingUpdated?.(normalized);
-      setActionState({ active: null, error: '', conflict: false, success: successLabel, lastPayload: null });
-      showNotification(successLabel, 'success');
+
+      if (actionKey === 'partner') setIsPartnerDirty(false);
+      if (actionKey === 'schedule') {
+        setIsScheduleDirty(false);
+        setIsStatusDirty(false);
+        if (normalized.scheduledArrivalAt) {
+          const parsed = extractIstDateTimeInputs(normalized.scheduledArrivalAt);
+          setArrivalDate(parsed.date);
+          setArrivalTime(parsed.time);
+        }
+        setNextStatus(normalized.status || 'scheduled');
+      }
+      if (actionKey === 'status') setIsStatusDirty(false);
+
+      const serverOverlaps = Array.isArray(res?.overlapWarnings) ? res.overlapWarnings : [];
+      const finalSuccess = serverOverlaps.length > 0
+        ? `${successLabel} Note: partner has ${serverOverlaps.length} nearby scheduled order(s) (${serverOverlaps.map((o) => `${o.bookingId} @ ${o.scheduledArrivalTime}`).join(', ')}).`
+        : successLabel;
+
+      setActionState({ active: null, error: '', conflict: false, success: finalSuccess, lastPayload: null });
+      showNotification(finalSuccess, serverOverlaps.length > 0 ? 'warning' : 'success');
       // Refresh latest AWS state in background to stay authoritative
       onRefreshBookings?.();
     } catch (err) {
+      if (activeBookingIdRef.current !== targetBookingId) return;
       // Revert to exact previous snapshot on failure — never fake success
       setLiveBooking(previousSnapshot);
       const httpStatus = err.response?.status;
@@ -194,6 +269,9 @@ const BookingDetailsModal = ({
           if (fresh) {
             setLiveBooking(fresh);
             onBookingUpdated?.(fresh);
+            setIsPartnerDirty(false);
+            setIsScheduleDirty(false);
+            setIsStatusDirty(false);
           }
         }
         onRefreshBookings?.();
@@ -240,41 +318,53 @@ const BookingDetailsModal = ({
   const handleScheduleArrival = async (e) => {
     e.preventDefault();
     if (!arrivalDate || !arrivalTime) {
-      setActionState({ active: null, error: 'Please select both arrival date and time.', conflict: false, success: '', lastPayload: null });
+      setActionState({ active: null, error: 'Please select both arrival date and time (IST).', conflict: false, success: '', lastPayload: null });
       return;
     }
-    const chosen = new Date(`${arrivalDate}T${arrivalTime}:00`);
-    if (Number.isNaN(chosen.getTime())) {
+    const chosen = parseIstDateTimeInputs(arrivalDate, arrivalTime);
+    if (!chosen) {
       setActionState({ active: null, error: 'Invalid date or time selected.', conflict: false, success: '', lastPayload: null });
       return;
     }
     if (chosen.getTime() < Date.now() - 60 * 1000) {
-      setActionState({ active: null, error: 'Arrival time cannot be in the past. Please select a future date & time.', conflict: false, success: '', lastPayload: null });
+      setActionState({ active: null, error: 'Arrival time cannot be in the past (IST). Please select a future date & time.', conflict: false, success: '', lastPayload: null });
       return;
     }
 
     const nowIso = new Date().toISOString();
     const prevCount = Number(liveBooking.arrivalUpdateCount || 0);
-    const nextCount = prevCount >= 1 ? prevCount + 1 : 1;
     const readable = formatScheduledArrivalLabel(chosen);
-    const safePartnerId = normalizePartnerId(selectedPartnerId || liveBooking.partnerId);
+    const chosenIso = chosen.toISOString();
+    const arrivalChanged =
+      chosenIso !== liveBooking.scheduledArrivalAt ||
+      readable !== liveBooking.scheduledArrivalTime;
+    const nextCount = arrivalChanged || prevCount === 0 ? prevCount + 1 : prevCount;
+
+    // Preserve already-assigned partner strictly (do not silently reassign from an unsaved dropdown change)
+    const safePartnerId = isPartnerAssigned
+      ? liveBooking.partnerId
+      : normalizePartnerId(selectedPartnerId);
     const partnerObj = safePartnerId !== 'UNASSIGNED'
       ? activePartners.find((p) => (p.id || p.partnerId) === safePartnerId)
       : null;
 
+    // Do not regress mid-flight statuses (enRoute/arrived/inProgress) when adjusting ETA
+    const isMidFlight = ['enRoute', 'reached', 'arrived', 'assessmentCompleted', 'inProgress'].includes(liveBooking.status);
+    const targetStatus = isMidFlight ? liveBooking.status : 'scheduled';
+
     const payload = {
-      status: 'scheduled',
+      status: targetStatus,
       scheduledArrivalTime: readable,
-      scheduledArrivalAt: chosen.toISOString(),
+      scheduledArrivalAt: chosenIso,
       arrivalUpdatedAt: nowIso,
       arrivalUpdateCount: nextCount,
-      partnerId: safePartnerId,
-      ...(safePartnerId !== 'UNASSIGNED'
+      ...(!isPartnerAssigned && safePartnerId !== 'UNASSIGNED'
         ? {
-            partnerName: (partnerObj?.name || partnerObj?.fullName || liveBooking.assignedPartnerName || '').trim(),
-            partnerPhone: (partnerObj?.phone || partnerObj?.phoneNumber || liveBooking.assignedPartnerPhone || '').trim(),
+            partnerId: safePartnerId,
+            partnerName: (partnerObj?.name || partnerObj?.fullName || '').trim(),
+            partnerPhone: (partnerObj?.phone || partnerObj?.phoneNumber || '').trim(),
           }
-        : { partnerName: '', partnerPhone: '' }),
+        : {}),
     };
 
     const overrideOk =
@@ -287,8 +377,8 @@ const BookingDetailsModal = ({
       'schedule',
       payload,
       nextCount > 1
-        ? `Arrival rescheduled (${nextCount}x) to ${readable}.`
-        : `Arrival confirmed for ${readable}.`
+        ? `Order ${liveBooking.bookingId} arrival rescheduled (${nextCount}x) to ${readable} IST.`
+        : `Order ${liveBooking.bookingId} arrival confirmed for ${readable} IST.`
     );
   };
 
@@ -296,6 +386,17 @@ const BookingDetailsModal = ({
     e.preventDefault();
     const target = nextStatus;
     if (!target) return;
+
+    if (target === 'scheduled' && !hasConfirmedArrival) {
+      setActionState({
+        active: null,
+        error: 'Please confirm an exact arrival date & time in the "Schedule Exact Arrival Time" card before setting status to "scheduled".',
+        conflict: false,
+        success: '',
+        lastPayload: null,
+      });
+      return;
+    }
 
     if (target === 'rejected' && !rejectionReason.trim()) {
       setActionState({
@@ -566,6 +667,15 @@ const BookingDetailsModal = ({
                       }`}>
                         {step.label}
                       </span>
+                      {step.key === 'scheduled' && hasConfirmedArrival && !(isRejected || isCancelled) && (
+                        <span className={`mt-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold whitespace-nowrap border ${
+                          arrivalCount > 1
+                            ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700'
+                            : 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 border-indigo-300 dark:border-indigo-700'
+                        }`}>
+                          {liveBooking.scheduledArrivalTime || scheduleInfo.date}
+                        </span>
+                      )}
                     </div>
                     {idx < timelineSteps.length - 1 && (
                       <div className={`flex-1 h-0.5 -mt-4 ${
@@ -617,49 +727,105 @@ const BookingDetailsModal = ({
           </div>
 
           {/* Exact Confirmed / Updated Arrival Time Banner */}
-          <div className={`rounded-xl border p-4 space-y-2 ${
-            arrivalCount > 1
-              ? 'border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20'
-              : 'border-indigo-100 dark:border-indigo-900/40 bg-indigo-50/40 dark:bg-indigo-950/20'
+          <div className={`rounded-xl border-2 p-4 space-y-2.5 ${
+            scheduleInfo.isOverdue
+              ? 'border-rose-300 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/25'
+              : arrivalCount > 1
+              ? 'border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/25'
+              : hasConfirmedArrival
+              ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/25'
+              : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/25'
           }`}>
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-xs font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-400 flex items-center gap-1.5">
-                <Clock className="h-3.5 w-3.5" /> Exact Confirmed / Updated Arrival Time
+              <span className={`text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                scheduleInfo.isOverdue
+                  ? 'text-rose-700 dark:text-rose-300'
+                  : arrivalCount > 1
+                  ? 'text-amber-800 dark:text-amber-300'
+                  : hasConfirmedArrival
+                  ? 'text-indigo-700 dark:text-indigo-300'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}>
+                <Clock className="h-4 w-4" />
+                {hasConfirmedArrival
+                  ? scheduleInfo.isOverdue
+                    ? 'Confirmed Arrival Time (Overdue)'
+                    : 'Confirmed Expected Arrival Time'
+                  : 'Expected Arrival Time (Not Yet Confirmed)'}
               </span>
-              {arrivalCount > 1 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
-                  UPDATED {arrivalCount}x {arrivalUpdatedIst ? `• ${arrivalUpdatedIst.date}, ${arrivalUpdatedIst.time}` : ''}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {arrivalRelative && hasConfirmedArrival && (
+                  <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                    scheduleInfo.isOverdue
+                      ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700'
+                      : 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-700'
+                  }`}>
+                    {arrivalRelative}
+                  </span>
+                )}
+                {arrivalCount > 1 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                    UPDATED {arrivalCount}x {arrivalUpdatedIst ? `• ${arrivalUpdatedIst.date}, ${arrivalUpdatedIst.time}` : ''}
+                  </span>
+                )}
+              </div>
             </div>
             <div className="grid sm:grid-cols-3 gap-3 text-xs">
               <div>
-                <span className="text-slate-500 block">Scheduled Arrival Time</span>
-                <span className="text-base font-black text-slate-900 dark:text-white">
+                <span className="text-slate-500 block">Order {liveBooking.bookingId} Arrival</span>
+                <span className="text-lg font-black text-slate-900 dark:text-white">
                   {liveBooking.scheduledArrivalTime || (scheduleInfo.isConfirmed ? scheduleInfo.date : 'Not yet confirmed')}
                 </span>
+                {scheduleInfo.isConfirmed && scheduleInfo.istTime && (
+                  <span className="block text-[10px] font-bold text-indigo-600 dark:text-indigo-400">
+                    {scheduleInfo.time}
+                  </span>
+                )}
               </div>
               <div>
-                <span className="text-slate-500 block">ISO Timestamp &amp; Relative</span>
+                <span className="text-slate-500 block">ISO Timestamp (UTC)</span>
                 <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300 block break-all">
                   {liveBooking.scheduledArrivalAt || '—'}
                 </span>
-                {arrivalRelative && (
-                  <span className="inline-block mt-0.5 text-[10px] font-bold text-indigo-600 dark:text-indigo-400">
-                    {arrivalRelative}
+                {arrivalUpdatedIst && (
+                  <span className="inline-block mt-0.5 text-[10px] font-semibold text-slate-500">
+                    Last scheduled: {arrivalUpdatedIst.date}, {arrivalUpdatedIst.time}
                   </span>
                 )}
               </div>
               <div>
                 <span className="text-slate-500 block">Preferred Slot (Customer)</span>
-                <span className="font-bold text-slate-800 dark:text-slate-200 block">
-                  {liveBooking.date || '—'} {liveBooking.time ? `• ${liveBooking.time}` : ''}
-                </span>
+                {(() => {
+                  const preferred = formatBookingSchedule({
+                    ...liveBooking,
+                    scheduledArrivalTime: '',
+                    scheduled_arrival_time: '',
+                    confirmedArrivalTime: '',
+                    confirmed_arrival_time: '',
+                    scheduledArrivalAt: '',
+                    scheduled_arrival_at: '',
+                    confirmedArrivalAt: '',
+                    confirmed_arrival_at: '',
+                  });
+                  return (
+                    <span className="font-bold text-slate-800 dark:text-slate-200 block">
+                      {preferred.date} • {preferred.time}
+                    </span>
+                  );
+                })()}
                 {arrivalCount > 0 && (
-                  <span className="text-[10px] text-slate-500">Update count: {arrivalCount}</span>
+                  <span className="text-[10px] text-slate-500">Schedule revision: #{arrivalCount}</span>
                 )}
               </div>
             </div>
+            {existingOverlaps.length > 0 && (
+              <div className="rounded-lg bg-rose-100/80 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 px-3 py-2 flex items-start gap-2 text-[11px] font-bold text-rose-800 dark:text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  Schedule overlap warning: This partner also has {existingOverlaps.map((o) => `${o.bookingId} (${o.scheduledArrivalTime}, ${o.diffMinutes}m apart)`).join(', ')}.
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Customer & Partner Info Grid */}
@@ -766,7 +932,10 @@ const BookingDetailsModal = ({
                 <div className="flex gap-2">
                   <select
                     value={selectedPartnerId}
-                    onChange={(e) => setSelectedPartnerId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedPartnerId(e.target.value);
+                      setIsPartnerDirty(true);
+                    }}
                     className="flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 outline-none focus:border-violet-500"
                   >
                     <option value="UNASSIGNED">Unassigned (&quot;UNASSIGNED&quot;)</option>
@@ -1000,29 +1169,66 @@ const BookingDetailsModal = ({
               </span>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 mb-1">Arrival Date</label>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-1">Arrival Date (IST)</label>
                   <input
                     type="date"
-                    min={getTodayDateStr()}
+                    min={getIstDateInputValue()}
                     value={arrivalDate}
-                    onChange={(e) => setArrivalDate(e.target.value)}
+                    onChange={(e) => {
+                      setArrivalDate(e.target.value);
+                      setIsScheduleDirty(true);
+                    }}
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 outline-none focus:border-indigo-500"
                     required
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 mb-1">Arrival Time</label>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-1">Arrival Time (IST)</label>
                   <input
                     type="time"
                     value={arrivalTime}
-                    onChange={(e) => setArrivalTime(e.target.value)}
+                    onChange={(e) => {
+                      setArrivalTime(e.target.value);
+                      setIsScheduleDirty(true);
+                    }}
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 outline-none focus:border-indigo-500"
                     required
                   />
                 </div>
               </div>
+              {schedulePreviewLabel && (
+                <div className="rounded-lg bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-indigo-800 px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Order {liveBooking.bookingId} preview:</span>
+                  <strong className="text-indigo-700 dark:text-indigo-300">{schedulePreviewLabel} IST</strong>
+                </div>
+              )}
+              {candidateOverlaps.length > 0 && (
+                <div className="rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 font-semibold flex items-start gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Partner overlap within 60m: {candidateOverlaps.map((o) => `${o.bookingId} (${o.scheduledArrivalTime}, ${o.diffMinutes}m apart)`).join(', ')}.
+                  </span>
+                </div>
+              )}
+              {otherPartnerActiveBookings.length > 0 && (
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 px-2.5 py-2 space-y-1 text-[10px]">
+                  <span className="font-bold uppercase tracking-wider text-slate-400 block">
+                    Partner&apos;s other scheduled bookings ({otherPartnerActiveBookings.length})
+                  </span>
+                  <div className="max-h-20 overflow-y-auto space-y-0.5">
+                    {otherPartnerActiveBookings.slice(0, 5).map((ob) => (
+                      <div key={ob.bookingId} className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                        <span className="font-mono font-bold">{ob.bookingId}</span>
+                        <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                          {ob.scheduledArrivalTime || formatScheduledArrivalLabel(ob.scheduledArrivalAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <p className="text-[10px] text-slate-500">
-                Sets <code>status: &quot;scheduled&quot;</code>, <code>arrivalUpdateCount: {arrivalCount >= 1 ? arrivalCount + 1 : 1}</code>, and syncs to Customer &amp; Partner Apps.
+                Updates <strong>only {liveBooking.bookingId}</strong> in DynamoDB (<code>scheduledArrivalTime</code>, <code>scheduledArrivalAt</code>, <code>arrivalUpdateCount</code>) so Customer &amp; Partner Apps sync immediately.
               </p>
               <button
                 type="submit"
@@ -1046,7 +1252,10 @@ const BookingDetailsModal = ({
                 <label className="block text-[10px] font-bold text-slate-500 mb-1">Lifecycle Status</label>
                 <select
                   value={nextStatus}
-                  onChange={(e) => setNextStatus(e.target.value)}
+                  onChange={(e) => {
+                    setNextStatus(e.target.value);
+                    setIsStatusDirty(true);
+                  }}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 outline-none focus:border-violet-500"
                 >
                   {ADMIN_STATUS_OPTIONS.map((opt) => (
@@ -1064,7 +1273,10 @@ const BookingDetailsModal = ({
                   <input
                     type="text"
                     value={rejectionReason}
-                    onChange={(e) => setRejectionReason(e.target.value)}
+                    onChange={(e) => {
+                      setRejectionReason(e.target.value);
+                      setIsStatusDirty(true);
+                    }}
                     placeholder="e.g., Partner unavailable in area"
                     className="w-full rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs outline-none focus:border-orange-500"
                     required
@@ -1079,7 +1291,10 @@ const BookingDetailsModal = ({
                   <input
                     type="text"
                     value={cancellationReason}
-                    onChange={(e) => setCancellationReason(e.target.value)}
+                    onChange={(e) => {
+                      setCancellationReason(e.target.value);
+                      setIsStatusDirty(true);
+                    }}
                     placeholder="e.g., Requested by customer over call"
                     className="w-full rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs outline-none focus:border-rose-500"
                   />

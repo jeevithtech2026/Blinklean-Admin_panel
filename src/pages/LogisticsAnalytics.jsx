@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Truck, MapPin, Navigation, Compass, AlertCircle, CheckCircle2, RefreshCw, Radio, Bell, Wrench, CircleDot, WifiOff } from 'lucide-react';
 import axiosInstance from '../api/axiosInstance';
+import { normalizeBookingsList, formatBookingSchedule } from '../utils/dataHelpers';
+import { getStatusMeta } from '../utils/bookingWorkflow';
 
 // ── Service Zones Configuration ───────────────────────────────────────────────
 const SERVICE_ZONES = [
@@ -50,20 +52,34 @@ const LogisticsAnalytics = () => {
 
       // ── Bookings: active routes + zone stats ──────────────────────────────
       if (bookingsRes.data?.data) {
-        const valid = bookingsRes.data.data.filter(
-          b => b.status && !['cancelled', 'failed'].includes(b.status.toLowerCase())
+        const normalized = normalizeBookingsList(bookingsRes.data.data);
+        const valid = normalized.filter(
+          (b) => b.status && !['cancelled', 'rejected', 'failed', 'unfulfilled'].includes(b.status)
         );
 
-        const mappedRoutes = valid.map(b => {
-          const s = b.status.toLowerCase();
-          let progress = 10, status = 'Departing', time = 'Scheduling...';
+        const mappedRoutes = valid.map((b) => {
+          const s = b.status;
+          const meta = getStatusMeta(s);
+          const sched = formatBookingSchedule(b);
+          let progress = 10;
+          let status = meta.label;
+          let time = sched.isConfirmed ? `${sched.date}${b.arrivalUpdateCount > 1 ? ` (${b.arrivalUpdateCount}x)` : ''}` : (sched.time !== '—' ? sched.time : 'Awaiting schedule');
+
           if (s === 'completed') { progress = 100; status = 'Delivered'; time = 'Fulfilled'; }
-          else if (s === 'confirmed') { progress = 35; status = 'On Route'; time = b.time || 'Next slot'; }
+          else if (s === 'inProgress' || s === 'assessmentCompleted') { progress = 80; }
+          else if (s === 'arrived' || s === 'reached') { progress = 65; }
+          else if (s === 'enRoute') { progress = 50; }
+          else if (s === 'scheduled') { progress = 35; }
+          else if (s === 'accepted' || s === 'confirmed' || s === 'assigned') { progress = 20; }
+
           return {
             id: b.bookingId,
-            driver: b.serviceName || 'Unknown Team',
+            driver: b.assignedPartnerName || b.serviceName || 'Unassigned',
             destination: (b.address || 'Location Unknown').substring(0, 30) + '...',
-            progress, status, time,
+            progress,
+            status,
+            isConfirmed: sched.isConfirmed,
+            time,
           };
         });
         setActiveRoutes(mappedRoutes);
@@ -289,18 +305,18 @@ const LogisticsAnalytics = () => {
                     <span className="font-mono font-bold text-slate-950 dark:text-slate-200">{route.id}</span>
                     <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold ${
                       route.status === 'Delivered' ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-900/40' :
-                      route.status === 'On Route'  ? 'bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-900/40' :
+                      ['Scheduled', 'On the Way', 'Arrived', 'In Progress / Weighing'].includes(route.status) ? 'bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-900/40' :
                                                      'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-500 border border-amber-100 dark:border-amber-900/40'
                     }`}>{route.status}</span>
                   </div>
                   <div className="flex justify-between items-center text-xs">
                     <span className="font-semibold text-slate-700 dark:text-slate-300 truncate max-w-[120px]">{route.driver}</span>
-                    <span className="text-slate-400 font-medium whitespace-nowrap">{route.time}</span>
+                    <span className={`font-medium whitespace-nowrap ${route.isConfirmed ? 'text-indigo-600 dark:text-indigo-400 font-bold' : 'text-slate-400'}`}>{route.time}</span>
                   </div>
                   <div className="w-full bg-slate-200 dark:bg-slate-700 rounded-full h-1.5 mt-1 overflow-hidden">
                     <div className={`h-1.5 rounded-full ${
                       route.status === 'Delivered' ? 'bg-emerald-500' :
-                      route.status === 'On Route'  ? 'bg-indigo-600' : 'bg-amber-500'
+                      ['Scheduled', 'On the Way', 'Arrived', 'In Progress / Weighing'].includes(route.status) ? 'bg-indigo-600' : 'bg-amber-500'
                     }`} style={{ width: `${route.progress}%` }}></div>
                   </div>
                 </div>

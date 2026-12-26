@@ -202,24 +202,73 @@ function normalizeScrapItems(rawItems) {
     });
 }
 
+function formatArrivalLabelFallback(rawIso) {
+  const ts = parseBookingTimestamp(rawIso);
+  if (!ts) return '';
+  const d = new Date(ts);
+  const day = d.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short',
+  });
+  const time = d
+    .toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+    .toUpperCase();
+  return `${day}, ${time}`;
+}
+
 export function formatBookingSchedule(booking) {
-  const scheduledReadable = booking?.scheduledArrivalTime || booking?.scheduled_arrival_time;
-  const scheduledIso = booking?.scheduledArrivalAt || booking?.scheduled_arrival_at;
-  if (scheduledReadable) {
+  const scheduledReadable = (
+    booking?.scheduledArrivalTime ||
+    booking?.scheduled_arrival_time ||
+    booking?.confirmedArrivalTime ||
+    booking?.confirmed_arrival_time ||
+    ''
+  ).toString().trim();
+  const scheduledIso = (
+    booking?.scheduledArrivalAt ||
+    booking?.scheduled_arrival_at ||
+    booking?.confirmedArrivalAt ||
+    booking?.confirmed_arrival_at ||
+    ''
+  ).toString().trim();
+  const scheduledTs = scheduledIso ? parseBookingTimestamp(scheduledIso) : 0;
+  const st = normalizeBookingStatus(booking?.status);
+  const isOverdue = Boolean(
+    scheduledTs &&
+    scheduledTs < Date.now() &&
+    ['pending', 'accepted', 'confirmed', 'assigned', 'open', 'scheduled'].includes(st)
+  );
+
+  if (scheduledReadable || scheduledTs) {
+    const label = scheduledReadable || formatArrivalLabelFallback(scheduledIso);
+    const istFmt = scheduledTs ? formatIstDateTime(scheduledIso, { includeSeconds: false }) : null;
     return {
-      date: scheduledReadable,
-      time: scheduledIso ? (formatIstDateTime(scheduledIso, { includeSeconds: false })?.time || 'Confirmed arrival') : 'Confirmed arrival',
+      date: label,
+      time: istFmt ? `${istFmt.date} • ${istFmt.time}` : 'Confirmed arrival (IST)',
+      istTime: istFmt ? istFmt.time : '',
       isConfirmed: true,
+      isOverdue,
     };
   }
-  if (scheduledIso) {
-    const parsedIso = formatIstDateTime(scheduledIso, { includeSeconds: false });
-    if (parsedIso) {
-      return { date: parsedIso.date, time: parsedIso.time, isConfirmed: true };
+
+  const rawTime = booking?.time || booking?.preferredTimeSlot || booking?.preferred_time_slot || booking?.slot || booking?.pickupDate || booking?.pickup_date || booking?.startTime || '';
+  const rawTimeStr = String(rawTime || '').trim();
+  // When time is a full ISO timestamp (e.g. Scrap pickupDate), derive BOTH date & time from it in IST
+  // instead of mixing a potentially mismatched date field (e.g. UTC createdAt date).
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(rawTimeStr)) {
+    const parsedTime = formatIstDateTime(rawTimeStr, { includeSeconds: false });
+    if (parsedTime) {
+      return { date: parsedTime.date, time: parsedTime.time, isConfirmed: false, isOverdue: false };
     }
   }
 
-  const rawDate = booking?.date || booking?.preferredDate || booking?.preferred_date || booking?.serviceDate;
+  const rawDate = booking?.date || booking?.preferredDate || booking?.preferred_date || booking?.serviceDate || booking?.pickupDate || booking?.pickup_date;
   let dateLabel = '—';
   if (rawDate && String(rawDate).toLowerCase() === 'today') {
     const createdFmt = formatIstDateTime(booking?.createdAt || booking?.updatedAt, { includeSeconds: false });
@@ -232,16 +281,7 @@ export function formatBookingSchedule(booking) {
     if (createdFmt) dateLabel = createdFmt.date;
   }
 
-  const rawTime = booking?.time || booking?.preferredTimeSlot || booking?.preferred_time_slot || booking?.slot || booking?.startTime || '';
-  let timeLabel = rawTime || '—';
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(rawTime))) {
-    const parsedTime = formatIstDateTime(rawTime, { includeSeconds: false });
-    if (parsedTime) {
-      timeLabel = parsedTime.time;
-      if (!rawDate) dateLabel = parsedTime.date;
-    }
-  }
-  return { date: dateLabel, time: timeLabel, isConfirmed: false };
+  return { date: dateLabel, time: rawTimeStr || '—', isConfirmed: false, isOverdue: false };
 }
 
 /**
@@ -344,12 +384,27 @@ export function normalizeBookingsList(rawBookings = []) {
       const canonicalStatus = normalizeBookingStatus(b.status);
       const isPaid = isBookingPaid({ ...b, isRecycle, status: canonicalStatus, amount, paymentId });
 
-      const scheduledArrivalTime = (b.scheduledArrivalTime || b.scheduled_arrival_time || '').toString().trim();
-      const scheduledArrivalAt = (b.scheduledArrivalAt || b.scheduled_arrival_at || '').toString().trim();
+      const rawScheduledIso = (
+        b.scheduledArrivalAt ||
+        b.scheduled_arrival_at ||
+        b.confirmedArrivalAt ||
+        b.confirmed_arrival_at ||
+        ''
+      ).toString().trim();
+      const parsedScheduledMs = rawScheduledIso ? parseBookingTimestamp(rawScheduledIso) : 0;
+      const scheduledArrivalAt = parsedScheduledMs ? new Date(parsedScheduledMs).toISOString() : rawScheduledIso;
+      const rawScheduledReadable = (
+        b.scheduledArrivalTime ||
+        b.scheduled_arrival_time ||
+        b.confirmedArrivalTime ||
+        b.confirmed_arrival_time ||
+        ''
+      ).toString().trim();
+      const scheduledArrivalTime = rawScheduledReadable || (parsedScheduledMs ? formatArrivalLabelFallback(scheduledArrivalAt) : '');
       const arrivalUpdatedAt = (b.arrivalUpdatedAt || b.arrival_updated_at || '').toString().trim();
       const rawCount = b.arrivalUpdateCount ?? b.arrival_update_count;
       const arrivalUpdateCount =
-        rawCount !== undefined && rawCount !== null && !Number.isNaN(Number(rawCount))
+        rawCount !== undefined && rawCount !== null && rawCount !== '' && !Number.isNaN(Number(rawCount))
           ? Number(rawCount)
           : (scheduledArrivalTime || scheduledArrivalAt ? 1 : 0);
 

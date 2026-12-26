@@ -44,18 +44,26 @@ const Bookings = () => {
     recipients: ['jeevith@blinklean.com', 'sunil@blinklean.com'],
   });
   const bookingsCountRef = useRef(bookings.length);
+  const fetchSeqRef = useRef(0);
+  const lastMutationTsRef = useRef(0);
 
   useEffect(() => {
     bookingsCountRef.current = bookings.length;
   }, [bookings.length]);
 
   const fetchBookings = useCallback(async ({ forceRefresh = false, silent = false } = {}) => {
+    const seq = ++fetchSeqRef.current;
+    const startedAt = Date.now();
     try {
       if (!silent && bookingsCountRef.current === 0) setLoading(true);
       if (forceRefresh && !silent) setRefreshing(true);
       if (!silent) setErrorMsg('');
 
       const resData = await fetchCachedEndpoint('/api/v1/data/bookings', { forceRefresh });
+      // Drop stale responses that started before a newer request or before a local mutation finished
+      if (seq !== fetchSeqRef.current || startedAt < lastMutationTsRef.current) {
+        return null;
+      }
       const normalized = normalizeBookingsList(Array.isArray(resData?.data) ? resData.data : []);
       if (resData?.adminEmailConfig) {
         setAdminEmailConfig(resData.adminEmailConfig);
@@ -67,6 +75,7 @@ const Bookings = () => {
       ingestBookingSnapshot(normalized, { silentInitial: true });
       return normalized;
     } catch (error) {
+      if (seq !== fetchSeqRef.current) return null;
       console.warn('[Bookings API Error] /api/v1/data/bookings failed.', error.message);
       setIsOffline(true);
       setErrorMsg(
@@ -74,8 +83,10 @@ const Bookings = () => {
       );
       return null;
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [ingestBookingSnapshot]);
 
@@ -91,8 +102,10 @@ const Bookings = () => {
   }, []);
 
   useEffect(() => {
-    fetchBookings({ forceRefresh: false });
+    // Show cached snapshot immediately if present, then always fetch authoritative AWS data
+    fetchBookings({ forceRefresh: true, silent: Boolean(cachedBookings?.data) });
     fetchPartners({ forceRefresh: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchBookings, fetchPartners]);
 
   // Real-time auto-refresh every 12 seconds + tab refocus / visibilitychange
@@ -133,6 +146,7 @@ const Bookings = () => {
     if (!updatedRaw) return;
     const targetId = updatedRaw.bookingId || updatedRaw.id;
     if (!targetId) return;
+    lastMutationTsRef.current = Date.now();
     setBookings((prev) => {
       const next = prev.map((item) =>
         item.bookingId === targetId
@@ -477,12 +491,13 @@ const Bookings = () => {
       ) : (
         <BookingsTable
           bookings={categoryBookings}
+          allBookings={bookings}
           partners={partners}
           statusFilter={statusFilter}
           onStatusFilterChange={setStatusFilter}
           onBookingDeleted={handleBookingDeleted}
           onBookingUpdated={handleBookingUpdated}
-          onRefreshBookings={() => fetchBookings({ forceRefresh: true })}
+          onRefreshBookings={() => fetchBookings({ forceRefresh: true, silent: true })}
           focusBookingId={focusBookingId}
           onClearFocusBookingId={clearFocusBookingId}
         />

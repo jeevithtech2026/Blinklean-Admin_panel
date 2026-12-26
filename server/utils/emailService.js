@@ -107,8 +107,8 @@ function formatSlotValue(raw) {
 }
 
 function resolveBookingSlotText(booking = {}) {
-  const scheduledReadable = booking.scheduledArrivalTime || booking.scheduled_arrival_time;
-  const scheduledIso = booking.scheduledArrivalAt || booking.scheduled_arrival_at;
+  const scheduledReadable = booking.scheduledArrivalTime || booking.scheduled_arrival_time || booking.confirmedArrivalTime || booking.confirmed_arrival_time;
+  const scheduledIso = booking.scheduledArrivalAt || booking.scheduled_arrival_at || booking.confirmedArrivalAt || booking.confirmed_arrival_at;
   if (scheduledReadable) {
     const count = Number(booking.arrivalUpdateCount ?? booking.arrival_update_count ?? 0);
     return `${scheduledReadable}${count > 1 ? ` (Updated ${count}x)` : ' (Confirmed Arrival)'}`;
@@ -121,6 +121,12 @@ function resolveBookingSlotText(booking = {}) {
   const rawTime = booking.time || booking.preferredTimeSlot || booking.preferred_time_slot || booking.startTime || booking.start_time || booking.slot || '';
   const dateLabel = formatSlotValue(rawDate);
   const timeLabel = formatSlotValue(rawTime);
+
+  // If rawTime is already a full ISO timestamp, prefer its full IST date & time
+  // instead of concatenating a potentially mismatched date field (e.g. UTC createdAt date).
+  if (timeLabel && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(rawTime).trim())) {
+    return timeLabel;
+  }
 
   if (dateLabel && timeLabel) {
     if (dateLabel === timeLabel || (String(rawDate).startsWith('20') && String(rawTime).startsWith('20') && String(rawDate).slice(0, 16) === String(rawTime).slice(0, 16))) {
@@ -195,8 +201,11 @@ function classifyBookingUpdateEvent(oldBooking = {}, newBooking = {}) {
   const newPartner = normalizePartnerKey(newBooking.partnerId ?? newBooking.partner_id);
   const oldArrCount = Number(oldBooking.arrivalUpdateCount ?? oldBooking.arrival_update_count ?? 0) || 0;
   const newArrCount = Number(newBooking.arrivalUpdateCount ?? newBooking.arrival_update_count ?? 0) || 0;
-  const oldArrTime = String(oldBooking.scheduledArrivalTime || oldBooking.scheduledArrivalAt || '').trim();
-  const newArrTime = String(newBooking.scheduledArrivalTime || newBooking.scheduledArrivalAt || '').trim();
+  const oldArrLabel = String(oldBooking.scheduledArrivalTime || oldBooking.scheduled_arrival_time || oldBooking.confirmedArrivalTime || oldBooking.confirmed_arrival_time || '').trim();
+  const newArrLabel = String(newBooking.scheduledArrivalTime || newBooking.scheduled_arrival_time || newBooking.confirmedArrivalTime || newBooking.confirmed_arrival_time || '').trim();
+  const oldArrIso = String(oldBooking.scheduledArrivalAt || oldBooking.scheduled_arrival_at || oldBooking.confirmedArrivalAt || oldBooking.confirmed_arrival_at || '').trim();
+  const newArrIso = String(newBooking.scheduledArrivalAt || newBooking.scheduled_arrival_at || newBooking.confirmedArrivalAt || newBooking.confirmed_arrival_at || '').trim();
+  const arrivalChanged = (newArrLabel && newArrLabel !== oldArrLabel) || (newArrIso && newArrIso !== oldArrIso);
 
   if (newStatus !== oldStatus) {
     if (newStatus === 'cancelled') return 'cancelled';
@@ -205,7 +214,7 @@ function classifyBookingUpdateEvent(oldBooking = {}, newBooking = {}) {
     if (newStatus === 'scheduled') return newArrCount > 1 ? 'rescheduled' : 'scheduled';
     return 'status_update';
   }
-  if (newArrCount > oldArrCount || (newArrTime && newArrTime !== oldArrTime)) {
+  if (newArrCount > oldArrCount || arrivalChanged) {
     return newArrCount > 1 ? 'rescheduled' : 'scheduled';
   }
   if (newPartner !== oldPartner) {

@@ -3,6 +3,7 @@ import {
   normalizeBookingStatus,
   normalizePartnerId,
   isScrapBooking,
+  isActiveBookingStatus,
   parseBookingTimestamp,
   invalidateFrontendCache,
 } from './dataHelpers';
@@ -140,15 +141,139 @@ export function getStatusMeta(rawStatus) {
 }
 
 /**
- * Formats a Date as readable arrival label, e.g. "22 Dec, 11:25 AM".
+ * Formats a Date / timestamp as readable IST arrival label, e.g. "22 Dec, 11:25 AM".
+ * Explicitly pinned to Asia/Kolkata so non-IST browsers never shift scheduled times.
  */
-export function formatScheduledArrivalLabel(dateObj) {
-  if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return '';
-  const day = dateObj.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
-  const time = dateObj
-    .toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true })
+export function formatScheduledArrivalLabel(dateOrRaw) {
+  const ts = dateOrRaw instanceof Date ? dateOrRaw.getTime() : parseBookingTimestamp(dateOrRaw);
+  if (!ts || Number.isNaN(ts)) return '';
+  const d = new Date(ts);
+  const day = d.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short',
+  });
+  const time = d
+    .toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
     .toUpperCase();
   return `${day}, ${time}`;
+}
+
+/**
+ * Returns YYYY-MM-DD in Asia/Kolkata (IST) for <input type="date">.
+ */
+export function getIstDateInputValue(dateOrRaw = Date.now()) {
+  const ts = dateOrRaw instanceof Date ? dateOrRaw.getTime() : parseBookingTimestamp(dateOrRaw);
+  if (!ts || Number.isNaN(ts)) return '';
+  return new Date(ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+/**
+ * Returns HH:mm (24h) in Asia/Kolkata (IST) for <input type="time">.
+ */
+export function getIstTimeInputValue(dateOrRaw = Date.now()) {
+  const ts = dateOrRaw instanceof Date ? dateOrRaw.getTime() : parseBookingTimestamp(dateOrRaw);
+  if (!ts || Number.isNaN(ts)) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(ts));
+  const hour = parts.find((p) => p.type === 'hour')?.value || '00';
+  const minute = parts.find((p) => p.type === 'minute')?.value || '00';
+  return `${hour === '24' ? '00' : hour}:${minute}`;
+}
+
+/**
+ * Returns default future IST { date, time } rounded up to the next 5-minute mark
+ * (safe across hour and midnight rollovers).
+ */
+export function getDefaultFutureIstDateTime(offsetMinutes = 60) {
+  const stepMs = 5 * 60 * 1000;
+  const targetMs = Math.ceil((Date.now() + offsetMinutes * 60 * 1000) / stepMs) * stepMs;
+  return {
+    date: getIstDateInputValue(targetMs),
+    time: getIstTimeInputValue(targetMs),
+  };
+}
+
+/**
+ * Converts YYYY-MM-DD and HH:mm entered in IST (Asia/Kolkata) into a Date object.
+ */
+export function parseIstDateTimeInputs(dateStr, timeStr) {
+  if (!dateStr || !timeStr) return null;
+  const d = new Date(`${String(dateStr).trim()}T${String(timeStr).trim()}:00+05:30`);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Extracts { date, time } inputs in IST from a booking's scheduledArrivalAt timestamp.
+ */
+export function extractIstDateTimeInputs(rawIso) {
+  const ts = parseBookingTimestamp(rawIso);
+  if (!ts) return getDefaultFutureIstDateTime(60);
+  return {
+    date: getIstDateInputValue(ts),
+    time: getIstTimeInputValue(ts),
+  };
+}
+
+/**
+ * Finds other active bookings assigned to the same partner whose confirmed arrival time
+ * falls within +/- windowMinutes of candidateIsoOrMs (excludes targetBookingId).
+ */
+export function findPartnerArrivalOverlaps(allBookings = [], targetBooking, candidateIsoOrMs, windowMinutes = 60) {
+  const targetId = targetBooking?.bookingId || '';
+  const safePartnerId = normalizePartnerId(targetBooking?.partnerId);
+  const candidateMs = typeof candidateIsoOrMs === 'number'
+    ? candidateIsoOrMs
+    : parseBookingTimestamp(candidateIsoOrMs);
+
+  if (safePartnerId === 'UNASSIGNED' || !candidateMs) return [];
+  const windowMs = windowMinutes * 60 * 1000;
+
+  return (allBookings || [])
+    .filter((other) => {
+      if (!other?.bookingId || other.bookingId === targetId) return false;
+      if (normalizePartnerId(other.partnerId) !== safePartnerId) return false;
+      if (!isActiveBookingStatus(other.status)) return false;
+      const otherMs = parseBookingTimestamp(other.scheduledArrivalAt);
+      if (!otherMs) return false;
+      return Math.abs(otherMs - candidateMs) < windowMs;
+    })
+    .map((other) => ({
+      bookingId: other.bookingId,
+      customerName: other.customerName || 'Customer',
+      serviceName: other.serviceName || '',
+      scheduledArrivalTime: other.scheduledArrivalTime || formatScheduledArrivalLabel(other.scheduledArrivalAt),
+      scheduledArrivalAt: other.scheduledArrivalAt,
+      status: other.status,
+      diffMinutes: Math.round(Math.abs(parseBookingTimestamp(other.scheduledArrivalAt) - candidateMs) / 60000),
+    }))
+    .sort((a, b) => a.diffMinutes - b.diffMinutes);
+}
+
+/**
+ * Build a Map<bookingId, overlap[]> across all bookings for same-partner arrival overlap detection.
+ */
+export function buildPartnerOverlapMap(allBookings = [], windowMinutes = 60) {
+  const map = new Map();
+  for (const b of allBookings || []) {
+    if (!b?.bookingId || !b.scheduledArrivalAt) continue;
+    if (normalizePartnerId(b.partnerId) === 'UNASSIGNED') continue;
+    if (!isActiveBookingStatus(b.status)) continue;
+    const overlaps = findPartnerArrivalOverlaps(allBookings, b, b.scheduledArrivalAt, windowMinutes);
+    if (overlaps.length > 0) {
+      map.set(b.bookingId, overlaps);
+    }
+  }
+  return map;
 }
 
 /**
@@ -330,12 +455,17 @@ export async function sendBookingToAdminEmailApi(bookingId) {
 
 /**
  * Detect deduplicated booking alerts for polling without spamming duplicates.
- * Key format: `${bookingId}:${type}:${updatedAt}:${arrivalUpdateCount}`
+ * Schedule alerts key on the arrival timestamp/label + arrivalUpdateCount so
+ * unrelated GPS pings bumping updatedAt never re-trigger arrival alerts.
  */
 export function buildAlertKey(booking, type) {
   const id = booking?.bookingId || '';
-  const updatedAt = booking?.updatedAt || booking?.createdAt || '';
   const count = Number(booking?.arrivalUpdateCount || 0);
+  if (type === 'scheduled' || type === 'rescheduled') {
+    const arrivalStamp = booking?.scheduledArrivalAt || booking?.scheduledArrivalTime || booking?.arrivalUpdatedAt || '';
+    return `${id}:${type}:${arrivalStamp}:${count}`;
+  }
+  const updatedAt = booking?.updatedAt || booking?.createdAt || '';
   return `${id}:${type}:${updatedAt}:${count}`;
 }
 
@@ -346,6 +476,7 @@ export function extractBookingAlertEvents(bookings = []) {
     const status = normalizeBookingStatus(b.status);
     const kind = isScrapBooking(b) ? 'Scrap & Recycling' : 'Service';
     const arrivalCount = Number(b.arrivalUpdateCount || 0);
+    const hasConfirmedArrival = Boolean(b.scheduledArrivalTime || b.scheduledArrivalAt);
     const timestamp = b.updatedAt || b.createdAt || new Date().toISOString();
 
     if (status === 'pending') {
@@ -385,14 +516,25 @@ export function extractBookingAlertEvents(bookings = []) {
       });
     }
 
-    if (arrivalCount > 1) {
+    if (arrivalCount > 1 && hasConfirmedArrival) {
       events.push({
         key: buildAlertKey(b, 'rescheduled'),
         bookingId: b.bookingId,
         type: 'rescheduled',
         severity: 'warning',
         title: `Arrival Time Rescheduled (${arrivalCount}x)`,
-        message: `${b.bookingId} updated to ${b.scheduledArrivalTime || 'new time'}`,
+        message: `${b.bookingId} (${b.customerName || 'Customer'}) updated to ${b.scheduledArrivalTime || formatScheduledArrivalLabel(b.scheduledArrivalAt)}`,
+        timestamp: b.arrivalUpdatedAt || timestamp,
+        booking: b,
+      });
+    } else if (hasConfirmedArrival && (status === 'scheduled' || arrivalCount === 1) && !['completed', 'cancelled', 'rejected'].includes(status)) {
+      events.push({
+        key: buildAlertKey(b, 'scheduled'),
+        bookingId: b.bookingId,
+        type: 'scheduled',
+        severity: 'success',
+        title: `Arrival Time Confirmed`,
+        message: `${b.bookingId} (${b.customerName || 'Customer'}) scheduled for ${b.scheduledArrivalTime || formatScheduledArrivalLabel(b.scheduledArrivalAt)}`,
         timestamp: b.arrivalUpdatedAt || timestamp,
         booking: b,
       });
